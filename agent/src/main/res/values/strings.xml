@@ -8,7 +8,7 @@
     <string name="enrollment_server_url">Server URL</string>
     <string name="enrollment_server_url_placeholder">https://mdm.example.com</string>
     <string name="enrollment_device_code">Device Code</string>
-    <string name="enrollment_device_code_placeholder">e.g., ABC123</string>
+    <string name="enrollment_device_code_placeholder">e.g., ABCD-1234</string>
     <string name="enrollment_button">Enroll Device</string>
     <string name="enrollment_button_enrolling">Enrolling…</string>
     <string name="enrollment_in_progress">Enrolling…</string>
@@ -16,6 +16,8 @@
     <string name="enrollment_failed">Enrollment failed: %1$s</string>
     <string name="enrollment_scan_qr">Scan QR Code</string>
     <string name="enrollment_enter_code_description">Enter the device code provided by your administrator to enroll this device.</string>
+    <string name="enrollment_device_owner_required">Device Owner Required</string>
+    <string name="enrollment_device_owner_description">This device must be provisioned as Device Owner before it can enroll. Contact your IT administrator or re-provision the device.</string>
 
     <!-- Status -->
     <string name="status_enrolled">Enrolled</string>
@@ -43,11 +45,13 @@
     <string name="error_network">Network error. Please check your connection.</string>
     <string name="error_server">Server error. Please try again later.</string>
     <string name="error_unknown">An unknown error occurred.</string>
+    <string name="error_invalid_code">Invalid code. Check it and try again.</string>
 
     <!-- Actions -->
     <string name="action_sync">Sync Now</string>
     <string name="action_unenroll">Unenroll Device</string>
     <string name="action_settings">Settings</string>
+    <string name="action_retry">Try Again</string>
 
     <!-- Launcher -->
     <string name="launcher_loading">Loading…</string>
@@ -58,4 +62,39 @@
     <string name="blocked_description">This application is not allowed by your organization\'s policy.</string>
     <string name="blocked_continue">Continue</string>
     <string name="blocked_admin">Admin</string>
+
+    <!-- Kiosk app status - after enrollment -->
+    <string name="kiosk_app_waiting_title">Device Enrolled!</string>
+    <string name="kiosk_app_waiting_subtitle">The app will be downloaded and installed shortly</string>
+    <string name="kiosk_app_waiting_description">Please wait while the device is prepared. The app installation starts automatically.</string>
+    <string name="kiosk_app_waiting_hint">Make sure the device is connected to the internet.</string>
+
+    <!-- Kiosk app download/install progress -->
+    <string name="kiosk_app_downloading_title">Downloading the app</string>
+    <string name="kiosk_app_downloading_progress">Downloading… %1$d%%</string>
+    <string name="kiosk_app_downloading_preparing">Preparing download…</string>
+
+    <string name="kiosk_app_installing_title">Installing the app</string>
+    <string name="kiosk_app_installing_progress">Installing…</string>
+    <string name="kiosk_app_installing_finishing">Finishing installation…</string>
+
+    <string name="kiosk_app_installed_title">App installed!</string>
+    <string name="kiosk_app_installed_description">The app was installed successfully. You can open it below.</string>
+    <string name="kiosk_app_open_button">Open app</string>
+
+    <string name="kiosk_app_error_title">Installation Error</string>
+    <string name="kiosk_app_error_download">Failed to download the app. Check your connection.</string>
+    <string name="kiosk_app_error_install">Failed to install the app.</string>
+
+    <!-- Device Info -->
+    <string name="device_id">Device ID</string>
+    <string name="device_status">Status</string>
+    <string name="device_last_seen">Last seen</string>
+
+    <!-- General -->
+    <string name="loading">Loading…</string>
+    <string name="please_wait">Please wait…</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
 </resources>

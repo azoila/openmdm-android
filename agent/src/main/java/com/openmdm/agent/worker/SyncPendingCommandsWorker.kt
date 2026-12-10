@@ -71,8 +71,8 @@ class SyncPendingCommandsWorker @AssistedInject constructor(
         val completedThreshold = now - TimeUnit.DAYS.toMillis(COMPLETED_RETENTION_DAYS)
         val failedThreshold = now - TimeUnit.DAYS.toMillis(FAILED_RETENTION_DAYS)
 
-        commandDao.deleteOldCompletedCommands(completedThreshold)
-        commandDao.deleteOldFailedCommands(MAX_COMMAND_RETRIES, failedThreshold)
+        val deletedCompleted = commandDao.deleteOldCompletedCommands(completedThreshold)
+        val deletedFailed = commandDao.deleteOldFailedCommands(MAX_COMMAND_RETRIES, failedThreshold)
 
         Log.d(TAG, "Cleaned up old commands")
     }

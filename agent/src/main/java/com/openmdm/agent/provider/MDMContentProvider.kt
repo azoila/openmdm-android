@@ -17,7 +17,7 @@ import kotlinx.coroutines.runBlocking
 /**
  * ContentProvider that exposes MDM enrollment information to other apps.
  *
- * This allows apps like MidiaMob Player to query the MDM agent for:
+ * This allows apps like the kiosk app to query the MDM agent for:
  * - Device ID (enrollment ID / pairing code)
  * - Server URL
  * - Enrollment status

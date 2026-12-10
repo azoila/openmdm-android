@@ -11,12 +11,12 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        minSdk = 26
+        minSdk = 24  // Android 7.0 (Nougat)
 
         consumerProguardFiles("consumer-rules.pro")
 
         aarMetadata {
-            minCompileSdk = 26
+            minCompileSdk = 24
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -1,5 +1,6 @@
 package com.openmdm.agent.util
 
+import android.app.ActivityManager
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -20,14 +21,11 @@ import com.openmdm.library.device.RestrictionManager
 import com.openmdm.library.device.ScreenManager
 import com.openmdm.library.file.FileDeploymentManager
 import dagger.hilt.android.qualifiers.ApplicationContext
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
-import java.net.URL
-import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -45,6 +43,9 @@ class DeviceOwnerManager @Inject constructor(
         context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
 
     private val packageManager: PackageManager = context.packageManager
+
+    // filesDir, not cacheDir: Android may clear the cache while a download is partway.
+    private val apkDownloader = ResumableApkDownloader(File(context.filesDir, "apk-downloads"))
 
     private val powerManager: PowerManager =
         context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -73,6 +74,47 @@ class DeviceOwnerManager @Inject constructor(
         return devicePolicyManager.isProfileOwnerApp(context.packageName)
     }
 
+    /**
+     * Revoke Device Owner privilege.
+     *
+     * Must clear all DPM state (lock task packages, user restrictions,
+     * kiosk mode) BEFORE calling clearDeviceOwnerApp(), because after the call
+     * the agent loses DPM permissions and cannot undo those settings.
+     */
+    fun clearDeviceOwner(): Result<Unit> {
+        return try {
+            if (!isDeviceOwner()) {
+                return Result.failure(SecurityException("Not device owner"))
+            }
+
+            // 1. Clear lock task packages (prevents bricking in lock task mode)
+            try {
+                devicePolicyManager.setLockTaskPackages(adminComponent, emptyArray())
+            } catch (e: Exception) {
+                android.util.Log.w("OpenMDM", "clearLockTaskPackages failed: ${e.message}")
+            }
+
+            // 2. Clear user restrictions
+            try {
+                val bundle = devicePolicyManager.getUserRestrictions(adminComponent)
+                for (key in bundle.keySet()) {
+                    devicePolicyManager.clearUserRestriction(adminComponent, key)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("OpenMDM", "clearUserRestrictions failed: ${e.message}")
+            }
+
+            // 3. Clear Device Owner
+            devicePolicyManager.clearDeviceOwnerApp(context.packageName)
+            android.util.Log.i("OpenMDM", "Device Owner cleared successfully")
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            android.util.Log.e("OpenMDM", "clearDeviceOwner failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
     // ============================================
     // Device Control Commands
     // ============================================
@@ -94,20 +136,24 @@ class DeviceOwnerManager @Inject constructor(
     }
 
     /**
-     * Reboot the device (requires Device Owner)
+     * Reboot the device (requires Device Owner).
+     * Always clears all persistent DPM state first to prevent boot deadlock.
      */
-    fun rebootDevice(): Result<Unit> {
-        return try {
-            if (isDeviceOwner()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    devicePolicyManager.reboot(adminComponent)
-                    Result.success(Unit)
-                } else {
-                    Result.failure(UnsupportedOperationException("Reboot requires Android N or higher"))
-                }
-            } else {
-                Result.failure(SecurityException("Device owner not enabled"))
+    suspend fun rebootDevice(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            if (!isDeviceOwner()) {
+                return@withContext Result.failure(SecurityException("Device owner not enabled"))
             }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                return@withContext Result.failure(UnsupportedOperationException("Reboot requires Android N or higher"))
+            }
+
+            android.util.Log.i("OpenMDM", "Clearing kiosk DPM state before reboot")
+            getKioskManager().clearPersistentDpmState()
+            Thread.sleep(500)
+
+            devicePolicyManager.reboot(adminComponent)
+            Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -138,306 +184,265 @@ class DeviceOwnerManager @Inject constructor(
     // App Installation Commands
     // ============================================
 
-    companion object {
-        private const val TAG = "DeviceOwnerManager"
-    }
-
     /**
-     * Data class for secure update parameters
-     */
-    data class SecureUpdateParams(
-        val apkUrl: String,
-        val packageName: String,
-        val expectedSha256: String,
-        val targetVersion: String,
-        val targetVersionCode: Int,
-        val minPreviousVersion: String? = null,
-        val isSelfUpdate: Boolean = false
-    )
-
-    /**
-     * Data class for update result with detailed status
-     */
-    data class UpdateResult(
-        val success: Boolean,
-        val message: String,
-        val fromVersion: String? = null,
-        val toVersion: String? = null,
-        val error: String? = null
-    )
-
-    /**
-     * Install APK silently with security verification (requires Device Owner)
+     * Ensure the MDM agent can install packages silently.
      *
-     * Security features:
-     * - SHA-256 hash verification
-     * - Downgrade protection
-     * - State backup for agent self-updates
-     * - Version constraint checking
+     * On API 24-25, a global "Unknown sources" toggle controls install permission.
+     * On API 26+, a per-app AppOps permission (OP_REQUEST_INSTALL_PACKAGES) is required.
+     * The Device Owner bypass in PackageInstallerSession SHOULD skip this check, but
+     * on API 26-27 the check happens at session construction time using
+     * isDeviceOwnerAppOnCallingUser() which fails on some OEM ROMs.
+     *
+     * This method tries multiple approaches to ensure silent install works:
+     * 1. Set INSTALL_NON_MARKET_APPS via DPM (all API levels, belt-and-suspenders)
+     * 2. Grant OP_REQUEST_INSTALL_PACKAGES via appops shell command (API 26+)
+     * 3. Disable Google Play Protect package verification (API 26+)
      */
-    suspend fun installApkSecurely(params: SecureUpdateParams): UpdateResult = withContext(Dispatchers.IO) {
+    fun enableUnknownSources() {
         try {
-            if (!isDeviceOwner()) {
-                return@withContext UpdateResult(
-                    success = false,
-                    message = "Silent install requires Device Owner",
-                    error = "DEVICE_OWNER_REQUIRED"
+            if (!isDeviceOwner()) return
+
+            // Set the legacy global "Unknown sources" toggle on ALL API levels.
+            // On API 24-25 this is the primary mechanism. On API 26+ it's deprecated
+            // but some OEM system code paths may still check it as a fallback.
+            try {
+                @Suppress("DEPRECATION")
+                devicePolicyManager.setSecureSetting(
+                    adminComponent,
+                    android.provider.Settings.Secure.INSTALL_NON_MARKET_APPS,
+                    "1"
                 )
+            } catch (e: Exception) {
+                android.util.Log.w("OpenMDM", "setSecureSetting(INSTALL_NON_MARKET_APPS) failed: ${e.message}")
             }
 
-            // Get current version info
-            val currentVersionInfo = try {
-                val packageInfo = packageManager.getPackageInfo(params.packageName, 0)
-                Pair(packageInfo.versionName ?: "unknown", packageInfo.longVersionCode.toInt())
-            } catch (e: PackageManager.NameNotFoundException) {
-                Pair("0.0.0", 0)
-            }
+            // API 26+: The per-app install permission (OP_REQUEST_INSTALL_PACKAGES)
+            // is managed by AppOps. Device Owner can't directly call AppOpsManager.setMode()
+            // (requires system-level MANAGE_APP_OPS_MODES permission), but we can try
+            // granting it via shell command and disabling package verification.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                grantInstallPackagesAppOps()
+                disablePackageVerification()
 
-            val (currentVersion, currentVersionCode) = currentVersionInfo
-
-            Log.i(TAG, "🔄 Secure update: ${params.packageName} from $currentVersion to ${params.targetVersion}")
-
-            // Downgrade protection: prevent installing older versions
-            if (params.targetVersionCode < currentVersionCode) {
-                Log.w(TAG, "⛔ Downgrade attempt blocked: $currentVersionCode -> ${params.targetVersionCode}")
-                return@withContext UpdateResult(
-                    success = false,
-                    message = "Downgrade not allowed",
-                    fromVersion = currentVersion,
-                    toVersion = params.targetVersion,
-                    error = "DOWNGRADE_BLOCKED"
-                )
-            }
-
-            // Check minimum previous version constraint
-            if (params.minPreviousVersion != null) {
-                if (compareVersions(currentVersion, params.minPreviousVersion) < 0) {
-                    Log.w(TAG, "⛔ Version constraint failed: $currentVersion < ${params.minPreviousVersion}")
-                    return@withContext UpdateResult(
-                        success = false,
-                        message = "Current version too old. Update to ${params.minPreviousVersion} first.",
-                        fromVersion = currentVersion,
-                        toVersion = params.targetVersion,
-                        error = "VERSION_CONSTRAINT_FAILED"
-                    )
-                }
-            }
-
-            // Backup state for agent self-update
-            if (params.isSelfUpdate) {
-                Log.i(TAG, "📦 Backing up agent state before self-update")
-                backupAgentState()
-            }
-
-            // Download APK
-            Log.i(TAG, "⬇️ Downloading APK from ${params.apkUrl}")
-            val apkFile = downloadApk(params.apkUrl, params.packageName)
-
-            // Verify SHA-256 hash
-            Log.i(TAG, "🔐 Verifying SHA-256 hash")
-            val actualHash = calculateSha256(apkFile)
-            if (!actualHash.equals(params.expectedSha256, ignoreCase = true)) {
-                apkFile.delete()
-                Log.e(TAG, "⛔ Hash mismatch! Expected: ${params.expectedSha256}, Got: $actualHash")
-                return@withContext UpdateResult(
-                    success = false,
-                    message = "APK hash verification failed",
-                    fromVersion = currentVersion,
-                    toVersion = params.targetVersion,
-                    error = "HASH_MISMATCH"
-                )
-            }
-            Log.i(TAG, "✅ Hash verified: $actualHash")
-
-            // Install using PackageInstaller
-            Log.i(TAG, "📲 Installing APK via PackageInstaller")
-            val result = installWithPackageInstaller(apkFile, params.packageName)
-
-            // Clean up
-            apkFile.delete()
-
-            if (result.isSuccess) {
-                Log.i(TAG, "✅ Update initiated: ${params.packageName} -> ${params.targetVersion}")
-                UpdateResult(
-                    success = true,
-                    message = "Update initiated successfully",
-                    fromVersion = currentVersion,
-                    toVersion = params.targetVersion
-                )
-            } else {
-                Log.e(TAG, "❌ Update failed: ${result.exceptionOrNull()?.message}")
-                UpdateResult(
-                    success = false,
-                    message = result.exceptionOrNull()?.message ?: "Installation failed",
-                    fromVersion = currentVersion,
-                    toVersion = params.targetVersion,
-                    error = "INSTALL_FAILED"
-                )
+                val canInstall = context.packageManager.canRequestPackageInstalls()
+                android.util.Log.i("OpenMDM", "enableUnknownSources: canRequestPackageInstalls=$canInstall, " +
+                    "API=${Build.VERSION.SDK_INT}, isDeviceOwner=${isDeviceOwner()}")
             }
         } catch (e: Exception) {
-            Log.e(TAG, "❌ Secure update exception", e)
-            UpdateResult(
-                success = false,
-                message = e.message ?: "Unknown error",
-                error = "EXCEPTION"
-            )
+            android.util.Log.w("OpenMDM", "enableUnknownSources failed: ${e.message}")
         }
     }
 
     /**
-     * Install APK silently (requires Device Owner) - Legacy method, use installApkSecurely for production
+     * Try granting ourselves the REQUEST_INSTALL_PACKAGES AppOps permission via shell.
+     *
+     * This may fail on some devices because `appops set` requires shell UID or
+     * MANAGE_APP_OPS_MODES permission. However, some OEM ROMs grant Device Owner
+     * apps elevated privileges for shell commands, so it's worth attempting.
      */
-    suspend fun installApkSilently(apkUrl: String, packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
+    private fun grantInstallPackagesAppOps() {
+        try {
+            val pb = ProcessBuilder("appops", "set", context.packageName, "REQUEST_INSTALL_PACKAGES", "allow")
+                .redirectErrorStream(true)
+            val process = pb.start()
+            val output = process.inputStream.bufferedReader().readText().trim()
+            val exitCode = process.waitFor()
+            if (exitCode == 0) {
+                android.util.Log.i("OpenMDM", "Granted REQUEST_INSTALL_PACKAGES via appops set")
+            } else {
+                android.util.Log.d("OpenMDM", "appops set REQUEST_INSTALL_PACKAGES: exit=$exitCode, out=$output " +
+                    "(expected on most devices — Device Owner UID lacks MANAGE_APP_OPS_MODES)")
+            }
+        } catch (e: Exception) {
+            android.util.Log.d("OpenMDM", "appops set exception: ${e.message}")
+        }
+
+        // Also try via cmd appops (different binary path on some devices)
+        try {
+            val pb = ProcessBuilder("cmd", "appops", "set", context.packageName, "REQUEST_INSTALL_PACKAGES", "allow")
+                .redirectErrorStream(true)
+            val process = pb.start()
+            val output = process.inputStream.bufferedReader().readText().trim()
+            val exitCode = process.waitFor()
+            if (exitCode == 0) {
+                android.util.Log.i("OpenMDM", "Granted REQUEST_INSTALL_PACKAGES via cmd appops")
+            } else {
+                android.util.Log.d("OpenMDM", "cmd appops set: exit=$exitCode, out=$output")
+            }
+        } catch (e: Exception) {
+            android.util.Log.d("OpenMDM", "cmd appops set exception: ${e.message}")
+        }
+    }
+
+    /**
+     * Disable Google Play Protect package verification.
+     *
+     * Play Protect CAN'T cause the "Install from this source?" dialog (that's AppOps),
+     * but it adds a separate verification delay and can show its own warnings.
+     * Disabling it removes one interference point for silent installs.
+     *
+     * Uses DPM.setGlobalSetting() which is explicitly allowed for PACKAGE_VERIFIER_ENABLE
+     * even on API 28+ (it's in the DPM allowed settings list).
+     */
+    private fun disablePackageVerification() {
+        try {
+            devicePolicyManager.setGlobalSetting(
+                adminComponent,
+                "package_verifier_enable",
+                "0"
+            )
+            android.util.Log.i("OpenMDM", "Disabled package verifier via Settings.Global")
+        } catch (e: Exception) {
+            android.util.Log.w("OpenMDM", "disablePackageVerification failed: ${e.message}")
+        }
+
+        // Also disable ADB install verification
+        try {
+            devicePolicyManager.setGlobalSetting(
+                adminComponent,
+                "verifier_verify_adb_installs",
+                "0"
+            )
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Install APK silently (requires Device Owner)
+     *
+     * @param expectedSha256 If provided, the downloaded APK's SHA-256 hash is verified
+     *   before installation. A mismatch causes the file to be deleted and a SecurityException
+     *   to be returned. Pass null to skip verification (backward compatible).
+     */
+    suspend fun installApkSilently(
+        apkUrl: String,
+        packageName: String,
+        commandId: String,
+        expectedSha256: String? = null,
+        /** From PendingInstalls.Claim.Started; returned with the result broadcast. */
+        installId: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             if (!isDeviceOwner()) {
+                android.util.Log.e("OpenMDM", "Silent install failed: Not Device Owner")
                 return@withContext Result.failure(SecurityException("Silent install requires Device Owner"))
             }
 
+            // Ensure install permissions are set before installing
+            enableUnknownSources()
+
+            android.util.Log.i("OpenMDM", "Installing $packageName from $apkUrl")
+
             // Download APK
-            val apkFile = downloadApk(apkUrl, packageName)
+            val apkFile = downloadApk(apkUrl, packageName, commandId, expectedSha256)
+
+            // Verify SHA-256 if expected hash is provided
+            if (expectedSha256 != null) {
+                val actualSha256 = computeSha256(apkFile)
+                if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                    android.util.Log.e("OpenMDM", "SHA-256 mismatch for $packageName: " +
+                        "expected=$expectedSha256, actual=$actualSha256")
+                    apkFile.delete()
+                    return@withContext Result.failure(
+                        SecurityException("SHA-256 mismatch: expected=$expectedSha256, actual=$actualSha256")
+                    )
+                }
+                android.util.Log.i("OpenMDM", "SHA-256 verified for $packageName: $actualSha256")
+            }
+
+            // Make APK world-readable so the `pm install` fallback (which runs as
+            // the shell user) can read it from the app's private cache directory.
+            apkFile.setReadable(true, false)
 
             // Install using PackageInstaller
-            val result = installWithPackageInstaller(apkFile, packageName)
+            // NOTE: APK is NOT deleted here — InstallResultReceiver needs it for pm install
+            // fallback if PackageInstaller returns STATUS_PENDING_USER_ACTION.
+            // The receiver deletes the APK after install completes or finally fails.
+            val result = installWithPackageInstaller(apkFile, packageName, installId)
 
-            // Clean up
-            apkFile.delete()
+            if (result.isSuccess) {
+                android.util.Log.i("OpenMDM", "Install session committed for $packageName")
+            } else {
+                // Session creation failed, clean up APK now
+                apkFile.delete()
+            }
 
             result
         } catch (e: Exception) {
+            android.util.Log.e("OpenMDM", "Install failed for $packageName: ${e.message}")
             Result.failure(e)
         }
     }
 
+    private var interruptedInstallsCleaned = false
+
     /**
-     * Calculate SHA-256 hash of a file
+     * Removes what an install cut off by a restart left behind: the finished APK and
+     * its PackageInstaller session, each up to the APK size on small storage. Partial
+     * downloads stay, they are what the replay resumes from.
+     *
+     * Once per process, before any command runs: later calls could hit a live install.
      */
-    private fun calculateSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { fis ->
+    @Synchronized
+    fun cleanupInterruptedInstalls() {
+        if (interruptedInstallsCleaned) return
+        interruptedInstallsCleaned = true
+
+        context.cacheDir.listFiles { file -> file.name.endsWith(".apk") }?.forEach { it.delete() }
+        try {
+            val packageInstaller = packageManager.packageInstaller
+            packageInstaller.mySessions.forEach { packageInstaller.abandonSession(it.sessionId) }
+        } catch (e: Exception) {
+            android.util.Log.w("OpenMDM", "Could not abandon old install sessions: ${e.message}")
+        }
+    }
+
+    /**
+     * Compute SHA-256 hash of a file.
+     */
+    private fun computeSha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
             val buffer = ByteArray(8192)
             var bytesRead: Int
-            while (fis.read(buffer).also { bytesRead = it } != -1) {
+            while (input.read(buffer).also { bytesRead = it } != -1) {
                 digest.update(buffer, 0, bytesRead)
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Compare semantic versions (e.g., "1.2.3" vs "1.2.4")
-     * Returns: negative if v1 < v2, 0 if equal, positive if v1 > v2
-     */
-    private fun compareVersions(v1: String, v2: String): Int {
-        val parts1 = v1.split(".").map { it.toIntOrNull() ?: 0 }
-        val parts2 = v2.split(".").map { it.toIntOrNull() ?: 0 }
-        val maxLength = maxOf(parts1.size, parts2.size)
-
-        for (i in 0 until maxLength) {
-            val p1 = parts1.getOrElse(i) { 0 }
-            val p2 = parts2.getOrElse(i) { 0 }
-            if (p1 != p2) return p1 - p2
-        }
-        return 0
-    }
-
-    /**
-     * Backup agent state before self-update
-     */
-    private fun backupAgentState() {
-        try {
-            val backupDir = File(context.filesDir, "agent_backup")
-            if (!backupDir.exists()) backupDir.mkdirs()
-
-            // Backup shared preferences
-            val prefsDir = File(context.dataDir, "shared_prefs")
-            if (prefsDir.exists()) {
-                prefsDir.listFiles()?.forEach { file ->
-                    file.copyTo(File(backupDir, file.name), overwrite = true)
-                }
-            }
-
-            // Create backup marker with timestamp
-            File(backupDir, "backup_marker.txt").writeText(
-                "backup_time=${System.currentTimeMillis()}\n" +
-                "version=${context.packageManager.getPackageInfo(context.packageName, 0).versionName}\n"
-            )
-
-            Log.i(TAG, "✅ Agent state backed up to $backupDir")
-        } catch (e: Exception) {
-            Log.e(TAG, "⚠️ Failed to backup agent state", e)
-        }
-    }
-
-    /**
-     * Restore agent state after update (called from BootReceiver)
-     */
-    fun restoreAgentState(): Boolean {
-        try {
-            val backupDir = File(context.filesDir, "agent_backup")
-            if (!backupDir.exists()) {
-                Log.d(TAG, "No backup to restore")
-                return false
-            }
-
-            val markerFile = File(backupDir, "backup_marker.txt")
-            if (!markerFile.exists()) {
-                Log.d(TAG, "No backup marker found")
-                return false
-            }
-
-            // Check if backup is recent (within last hour)
-            val markerContent = markerFile.readText()
-            val backupTime = markerContent.lines()
-                .find { it.startsWith("backup_time=") }
-                ?.substringAfter("=")?.toLongOrNull() ?: 0
-
-            if (System.currentTimeMillis() - backupTime > 3600000) {
-                Log.d(TAG, "Backup too old, skipping restore")
-                backupDir.deleteRecursively()
-                return false
-            }
-
-            Log.i(TAG, "🔄 Restoring agent state from backup")
-
-            // Restore shared preferences
-            val prefsDir = File(context.dataDir, "shared_prefs")
-            backupDir.listFiles()?.filter { it.name.endsWith(".xml") }?.forEach { file ->
-                file.copyTo(File(prefsDir, file.name), overwrite = true)
-            }
-
-            // Clean up backup
-            backupDir.deleteRecursively()
-
-            Log.i(TAG, "✅ Agent state restored successfully")
-            return true
-        } catch (e: Exception) {
-            Log.e(TAG, "⚠️ Failed to restore agent state", e)
-            return false
-        }
-    }
-
-    private suspend fun downloadApk(url: String, packageName: String): File = withContext(Dispatchers.IO) {
-        val apkFile = File(context.cacheDir, "$packageName.apk")
-
-        URL(url).openStream().use { input ->
-            apkFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        }
-
+    private suspend fun downloadApk(
+        url: String,
+        packageName: String,
+        commandId: String,
+        expectedSha256: String?
+    ): File = withContext(Dispatchers.IO) {
+        val apkFile = File(context.cacheDir, "${packageName}_${commandId}.apk")
+        apkDownloader.download(url, packageName, expectedSha256, apkFile)
         apkFile
     }
 
-    private fun installWithPackageInstaller(apkFile: File, packageName: String): Result<Unit> {
+    private fun installWithPackageInstaller(apkFile: File, packageName: String, installId: String?): Result<Unit> {
         return try {
             val packageInstaller = packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
 
-            // Grant all runtime permissions automatically
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.setInstallReason(PackageManager.INSTALL_REASON_DEVICE_SETUP)
+            // Set install reason: POLICY tells the system this is an MDM-managed install
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                params.setInstallReason(PackageManager.INSTALL_REASON_POLICY)
             }
+
+            // API 31+: Explicitly request no user action (belt-and-suspenders with Device Owner bypass)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+
             params.setAppPackageName(packageName)
+
+            android.util.Log.d("OpenMDM", "Creating install session: pkg=$packageName, API=${Build.VERSION.SDK_INT}, " +
+                "isDeviceOwner=${isDeviceOwner()}" +
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    ", canRequestPackageInstalls=${context.packageManager.canRequestPackageInstalls()}" else "")
 
             val sessionId = packageInstaller.createSession(params)
             val session = packageInstaller.openSession(sessionId)
@@ -450,16 +455,26 @@ class DeviceOwnerManager @Inject constructor(
                 }
             }
 
-            // Create pending intent for result
+            // Create pending intent for result — pass APK path so the receiver can
+            // retry with `pm install` if PackageInstaller returns STATUS_PENDING_USER_ACTION.
             val intent = Intent(context, InstallResultReceiver::class.java)
             intent.action = "com.openmdm.agent.INSTALL_RESULT"
             intent.putExtra("packageName", packageName)
+            intent.putExtra("apkPath", apkFile.absolutePath)
+            installId?.let { intent.putExtra(InstallResultReceiver.EXTRA_INSTALL_ID, it) }
 
+            // FLAG_MUTABLE is required on API 31+ (PendingIntents are immutable by default).
+            // On API < 31, use FLAG_UPDATE_CURRENT alone (all PendingIntents are mutable).
+            val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+            } else {
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT
+            }
             val pendingIntent = android.app.PendingIntent.getBroadcast(
                 context,
                 sessionId,
                 intent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+                pendingIntentFlags
             )
 
             // Commit session
@@ -563,6 +578,7 @@ class DeviceOwnerManager @Inject constructor(
             "android.permission.CAMERA",
             "android.permission.RECORD_AUDIO",
             "android.permission.READ_PHONE_STATE",
+            "android.permission.READ_PHONE_NUMBERS",
             "android.permission.CALL_PHONE",
             "android.permission.READ_CONTACTS",
             "android.permission.WRITE_CONTACTS"
@@ -629,11 +645,84 @@ class DeviceOwnerManager @Inject constructor(
     }
 
     // ============================================
+    // Application Restrictions (RestrictionsManager IPC)
+    // ============================================
+
+    /**
+     * Push application restrictions to a managed app via DPM.
+     *
+     * The target app reads these via `RestrictionsManager.getApplicationRestrictions()`
+     * and receives `ACTION_APPLICATION_RESTRICTIONS_CHANGED` broadcasts on updates.
+     * This is the Android-canonical way for a Device Owner to push config to managed apps.
+     */
+    fun pushApplicationRestrictions(targetPackage: String, restrictions: android.os.Bundle): Result<Unit> {
+        return try {
+            if (!isDeviceOwner()) {
+                return Result.failure(SecurityException("Application restrictions require Device Owner"))
+            }
+            devicePolicyManager.setApplicationRestrictions(adminComponent, targetPackage, restrictions)
+            android.util.Log.d("OpenMDM", "Pushed application restrictions to $targetPackage " +
+                "(keys: ${restrictions.keySet().joinToString()})")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            android.util.Log.w("OpenMDM", "Failed to push restrictions to $targetPackage: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Build a restrictions Bundle for the kiosk app with enrollment and config data.
+     */
+    fun buildKioskRestrictions(
+        lockTaskEnabled: Boolean,
+        serverUrl: String?,
+        deviceId: String?,
+        kioskConfigJson: String? = null
+    ): android.os.Bundle {
+        return android.os.Bundle().apply {
+            putBoolean("lock_task_enabled", lockTaskEnabled)
+            serverUrl?.let { putString("server_url", it) }
+            deviceId?.let { putString("device_id", it) }
+            kioskConfigJson?.let { putString("kiosk_config", it) }
+            putLong("updated_at", System.currentTimeMillis())
+        }
+    }
+
+    // ============================================
+    // Cross-App IPC (Signature-Protected Broadcasts)
+    // ============================================
+
+    companion object {
+        private const val KIOSK_PERMISSION = "com.openmdm.permission.KIOSK_CONTROL"
+    }
+
+    /**
+     * Send a signature-protected broadcast command to the kiosk app.
+     *
+     * @param action The broadcast action (e.g., "com.openmdm.ENTER_LOCK_TASK")
+     * @param targetPackage The kiosk app package name
+     * @param extras Optional extras to include in the broadcast
+     */
+    fun sendKioskCommand(action: String, targetPackage: String, extras: android.os.Bundle? = null) {
+        try {
+            val intent = Intent(action).apply {
+                setPackage(targetPackage)
+                extras?.let { putExtras(it) }
+            }
+            context.sendBroadcast(intent, KIOSK_PERMISSION)
+            android.util.Log.d("OpenMDM", "Sent kiosk command: $action -> $targetPackage")
+        } catch (e: Exception) {
+            android.util.Log.w("OpenMDM", "Failed to send kiosk command $action: ${e.message}")
+        }
+    }
+
+    // ============================================
     // Kiosk Mode / Lock Task
     // ============================================
 
     /**
-     * Set allowed lock task packages (for kiosk mode)
+     * Raw DPM call to set lock task packages. Only use for clearing stale packages (empty list).
+     * For kiosk configuration, use [getKioskManager] → [KioskManager.configureKioskMode].
      */
     fun setLockTaskPackages(packages: List<String>): Result<Unit> {
         return try {
@@ -647,35 +736,6 @@ class DeviceOwnerManager @Inject constructor(
             )
 
             Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * Start lock task mode for a package (kiosk mode)
-     */
-    fun startLockTaskMode(packageName: String): Result<Unit> {
-        return try {
-            if (!isDeviceOwner()) {
-                return Result.failure(SecurityException("Lock task requires Device Owner"))
-            }
-
-            // First, allow the package
-            devicePolicyManager.setLockTaskPackages(
-                adminComponent,
-                arrayOf(packageName, context.packageName)
-            )
-
-            // Launch the app in lock task mode
-            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launchIntent)
-                Result.success(Unit)
-            } else {
-                Result.failure(Exception("Could not find launch intent for $packageName"))
-            }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -717,6 +777,30 @@ class DeviceOwnerManager @Inject constructor(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /** Settings.Global.ADB_ENABLED; null when it can't be read. */
+    fun isAdbEnabled(): Boolean? = try {
+        android.provider.Settings.Global.getInt(
+            context.contentResolver,
+            android.provider.Settings.Global.ADB_ENABLED
+        ) == 1
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Turn USB debugging on/off through the global setting (device owner,
+     * API 21+). Used by the on-site unlock. Unlike [setAdbEnabled] this works
+     * on API 25, where the policy restrictions are skipped altogether.
+     */
+    fun setAdbGlobalSetting(enabled: Boolean): Result<Unit> = runCatching {
+        require(isDeviceOwner()) { "ADB control requires Device Owner" }
+        devicePolicyManager.setGlobalSetting(
+            adminComponent,
+            android.provider.Settings.Global.ADB_ENABLED,
+            if (enabled) "1" else "0"
+        )
     }
 
     /**
@@ -846,10 +930,10 @@ class DeviceOwnerManager @Inject constructor(
     }
 
     /**
-     * Get KioskManager for lock task mode and kiosk controls
+     * Get KioskManager for kiosk mode controls.
      */
     fun getKioskManager(): KioskManager {
-        return _kioskManager ?: KioskManager.create(context, adminComponent).also {
+        return _kioskManager ?: KioskManager.create(context, adminComponent, getRestrictionManager()).also {
             _kioskManager = it
         }
     }

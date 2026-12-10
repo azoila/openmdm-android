@@ -19,6 +19,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import com.openmdm.agent.service.MDMService
 import org.robolectric.annotation.Config
 import retrofit2.Response
 import java.io.IOException
@@ -63,7 +65,7 @@ class CommandWorkerTest {
         commandDao = mockk(relaxed = true)
 
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
-        coEvery { mdmApi.acknowledgeCommand(any(), any()) } returns Response.success(Unit)
+        coEvery { mdmApi.acknowledgeCommand(any(), any()) } returns Response.success(com.openmdm.agent.data.AgentEnvelope<Any?>(ok = true, action = "none", data = null, message = null))
     }
 
     @After
@@ -179,9 +181,9 @@ class CommandWorkerTest {
 
         val result = worker.doWork()
 
-        // Should still succeed even if ack fails
+        // Should still succeed (and still hand the command to MDMService) even if ack fails
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        coVerify { commandDao.markCompleted(testCommandId, any()) }
+        assertDelegatedToService(testCommandId)
     }
 
     // ============================================
@@ -202,7 +204,9 @@ class CommandWorkerTest {
     }
 
     @Test
-    fun `marks command completed on success`() = runTest {
+    fun `delegates to MDMService and leaves completion to it`() = runTest {
+        // Since e9e9fb4 the worker only hands the command off; MDMService marks
+        // it completed/failed once it has actually run (and reports the result).
         val worker = createWorker(
             commandId = testCommandId,
             commandType = testCommandType,
@@ -212,7 +216,17 @@ class CommandWorkerTest {
         val result = worker.doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        coVerify { commandDao.markCompleted(testCommandId, any()) }
+        assertDelegatedToService(testCommandId)
+        coVerify(exactly = 0) { commandDao.markCompleted(any(), any()) }
+        coVerify(exactly = 0) { commandDao.markFailed(any(), any(), any()) }
+    }
+
+    private fun assertDelegatedToService(commandId: String) {
+        val intent = shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
+        assertThat(intent).isNotNull()
+        assertThat(intent.component?.className).isEqualTo(MDMService::class.java.name)
+        assertThat(intent.action).isEqualTo(MDMService.ACTION_PROCESS_COMMAND)
+        assertThat(intent.getStringExtra(MDMService.EXTRA_COMMAND)).contains(commandId)
     }
 
     @Test

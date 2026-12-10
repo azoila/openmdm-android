@@ -92,10 +92,20 @@ class DeviceManager private constructor(
         devicePolicyManager.lockNow()
     }
 
-    fun rebootDevice(): Result<Unit> = runCatching {
-        require(isDeviceOwner()) { "Device owner not enabled" }
-        require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) { "Reboot requires Android N+" }
-        devicePolicyManager.reboot(adminComponent)
+    /**
+     * Reboot the device (requires Device Owner).
+     * Always clears all persistent DPM state first to prevent boot deadlock.
+     */
+    suspend fun rebootDevice(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(isDeviceOwner()) { "Device owner not enabled" }
+            require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) { "Reboot requires Android N+" }
+
+            getKioskManager().clearPersistentDpmState()
+            Thread.sleep(500)
+
+            devicePolicyManager.reboot(adminComponent)
+        }
     }
 
     fun wipeDevice(flags: Int = 0): Result<Unit> = runCatching {
@@ -142,8 +152,13 @@ class DeviceManager private constructor(
         val packageInstaller = packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
 
+        // INSTALL_REASON_POLICY tells the system this is an MDM-managed install
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            params.setInstallReason(PackageManager.INSTALL_REASON_POLICY)
+        }
+        // API 31+: Explicitly request no user action (belt-and-suspenders with Device Owner bypass)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            params.setInstallReason(PackageManager.INSTALL_REASON_DEVICE_SETUP)
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
         params.setAppPackageName(packageName)
 
@@ -280,30 +295,6 @@ class DeviceManager private constructor(
     }
 
     // ============================================
-    // Kiosk Mode / Lock Task
-    // ============================================
-
-    fun setLockTaskPackages(packages: List<String>): Result<Unit> = runCatching {
-        require(isDeviceOwner()) { "Lock task requires Device Owner" }
-        devicePolicyManager.setLockTaskPackages(adminComponent, packages.toTypedArray())
-    }
-
-    fun startLockTaskMode(packageName: String): Result<Unit> = runCatching {
-        require(isDeviceOwner()) { "Lock task requires Device Owner" }
-
-        devicePolicyManager.setLockTaskPackages(
-            adminComponent,
-            arrayOf(packageName, context.packageName)
-        )
-
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-            ?: throw IllegalStateException("Could not find launch intent for $packageName")
-
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(launchIntent)
-    }
-
-    // ============================================
     // System Settings
     // ============================================
 
@@ -389,7 +380,7 @@ class DeviceManager private constructor(
      * Get KioskManager for lock task mode and kiosk controls
      */
     fun getKioskManager(): KioskManager {
-        return _kioskManager ?: KioskManager.create(context, adminComponent).also {
+        return _kioskManager ?: KioskManager.create(context, adminComponent, getRestrictionManager()).also {
             _kioskManager = it
         }
     }

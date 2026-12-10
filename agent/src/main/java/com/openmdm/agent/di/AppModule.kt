@@ -11,7 +11,14 @@ import com.openmdm.agent.data.local.dao.CommandDao
 import com.openmdm.agent.data.repository.AppRepositoryImpl
 import com.openmdm.agent.domain.repository.IAppRepository
 import com.openmdm.agent.domain.repository.IEnrollmentRepository
+import com.openmdm.agent.network.LocalUnlockHeaderInterceptor
+import com.openmdm.agent.network.PinningAwareCallFactory
+import com.openmdm.agent.network.PinningOverride
+import com.openmdm.agent.network.ProtocolHeaderInterceptor
 import com.openmdm.agent.network.RetryInterceptor
+import com.openmdm.agent.network.ServerCertificatePinner
+import com.openmdm.agent.security.AndroidKeystoreDeviceIdentity
+import com.openmdm.agent.security.DeviceIdentity
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -31,16 +38,43 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideOkHttpClient(retryInterceptor: RetryInterceptor): OkHttpClient {
+    fun provideOkHttpClient(
+        retryInterceptor: RetryInterceptor,
+        protocolHeaderInterceptor: ProtocolHeaderInterceptor,
+        localUnlockHeaderInterceptor: LocalUnlockHeaderInterceptor,
+    ): OkHttpClient {
         return OkHttpClient.Builder()
+            // Stamp every request with X-Openmdm-Protocol: 2 so the
+            // server returns AgentEnvelope bodies.
+            .addInterceptor(protocolHeaderInterceptor)
+            // Heartbeats carry the on-site unlock key id (agent 1.17+).
+            .addInterceptor(localUnlockHeaderInterceptor)
             .addInterceptor(retryInterceptor)
+            .apply {
+                // TLS certificate pinning is opt-in via BuildConfig.
+                // Without a pin configured at build time, pinned-key
+                // enrollment (Phase 2b) is a net security regression
+                // because a MITM on first-enroll can substitute the
+                // attacker's server TLS cert and capture the device's
+                // public key. See ServerCertificatePinner KDoc for
+                // the gradle property wiring and how to obtain the
+                // SPKI hash. Pinning stays disabled until the
+                // production pin values are supplied — at which
+                // point this code picks them up automatically.
+                ServerCertificatePinner.fromBuildConfig()?.let { pinner ->
+                    certificatePinner(pinner)
+                }
+            }
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .apply {
                 if (BuildConfig.DEBUG) {
+                    // The fleet runs the debug-signed build and collect_agent_logs
+                    // uploads logcat, so never log headers or bodies here: they
+                    // carry the device's bearer token.
                     addInterceptor(HttpLoggingInterceptor().apply {
-                        level = HttpLoggingInterceptor.Level.BODY
+                        level = HttpLoggingInterceptor.Level.BASIC
                     })
                 }
             }
@@ -49,12 +83,28 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideRetrofit(okHttpClient: OkHttpClient): Retrofit {
+    fun provideDeviceIdentity(
+        @ApplicationContext context: Context,
+    ): DeviceIdentity = AndroidKeystoreDeviceIdentity(context)
+
+    @Provides
+    @Singleton
+    fun providePinningOverride(@ApplicationContext context: Context): PinningOverride =
+        PinningOverride(
+            context.getSharedPreferences("pinning_override", Context.MODE_PRIVATE),
+            BuildConfig.PIN_OVERRIDE_PUBLIC_KEY,
+        )
+
+    @Provides
+    @Singleton
+    fun provideRetrofit(okHttpClient: OkHttpClient, pinningOverride: PinningOverride): Retrofit {
         return Retrofit.Builder()
             .baseUrl(BuildConfig.MDM_SERVER_URL.let {
                 if (it.endsWith("/")) it else "$it/"
             })
-            .client(okHttpClient)
+            // Pinned client normally; same client without pins while a
+            // signed FCM override is active (see PinningOverride).
+            .callFactory(PinningAwareCallFactory(okHttpClient, pinningOverride))
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }

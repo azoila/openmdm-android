@@ -1,24 +1,27 @@
 package com.openmdm.agent.ui.theme
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 
+/**
+ * Agent theme: dark-first, built on [AgentColors].
+ */
+
+// Light color scheme (fallback, rarely used)
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF1976D2),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFBBDEFB),
-    onPrimaryContainer = Color(0xFF0D47A1),
-    secondary = Color(0xFF26A69A),
+    primary = AgentColors.Primary,
+    onPrimary = AgentColors.OnPrimary,
+    primaryContainer = AgentColors.PrimaryLight,
+    onPrimaryContainer = AgentColors.PrimaryDark,
+    secondary = AgentColors.Accent,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFB2DFDB),
-    onSecondaryContainer = Color(0xFF00695C),
-    tertiary = Color(0xFF7E57C2),
+    secondaryContainer = AgentColors.AccentLight,
+    onSecondaryContainer = AgentColors.AccentDark,
+    tertiary = AgentColors.Info,
     onTertiary = Color.White,
-    error = Color(0xFFD32F2F),
+    error = AgentColors.Error,
     onError = Color.White,
     errorContainer = Color(0xFFFFCDD2),
     onErrorContainer = Color(0xFFB71C1C),
@@ -28,47 +31,43 @@ private val LightColorScheme = lightColorScheme(
     onSurface = Color(0xFF212121),
     surfaceVariant = Color(0xFFEEEEEE),
     onSurfaceVariant = Color(0xFF424242),
-    outline = Color(0xFFBDBDBD)
+    outline = AgentColors.Outline
 )
 
+// Dark color scheme (primary theme)
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFF64B5F6),
-    onPrimary = Color(0xFF0D47A1),
-    primaryContainer = Color(0xFF1565C0),
-    onPrimaryContainer = Color(0xFFBBDEFB),
-    secondary = Color(0xFF80CBC4),
-    onSecondary = Color(0xFF00695C),
-    secondaryContainer = Color(0xFF00897B),
-    onSecondaryContainer = Color(0xFFB2DFDB),
-    tertiary = Color(0xFFB39DDB),
-    onTertiary = Color(0xFF4527A0),
-    error = Color(0xFFEF5350),
-    onError = Color(0xFFB71C1C),
+    primary = AgentColors.PrimaryLight,
+    onPrimary = AgentColors.PrimaryDark,
+    primaryContainer = AgentColors.Primary,
+    onPrimaryContainer = Color.White,
+    secondary = AgentColors.Accent,
+    onSecondary = Color.Black,
+    secondaryContainer = AgentColors.AccentDark,
+    onSecondaryContainer = AgentColors.AccentLight,
+    tertiary = AgentColors.Info,
+    onTertiary = AgentColors.PrimaryDark,
+    error = AgentColors.Error,
+    onError = Color.White,
     errorContainer = Color(0xFFC62828),
     onErrorContainer = Color(0xFFFFCDD2),
-    background = Color(0xFF121212),
-    onBackground = Color(0xFFE0E0E0),
-    surface = Color(0xFF1E1E1E),
-    onSurface = Color(0xFFE0E0E0),
-    surfaceVariant = Color(0xFF2C2C2C),
-    onSurfaceVariant = Color(0xFFBDBDBD),
-    outline = Color(0xFF757575)
+    background = AgentColors.Background,
+    onBackground = AgentColors.OnBackground,
+    surface = AgentColors.Surface,
+    onSurface = AgentColors.OnSurface,
+    surfaceVariant = AgentColors.SurfaceVariant,
+    onSurfaceVariant = AgentColors.TextSecondary,
+    outline = AgentColors.Outline,
+    outlineVariant = AgentColors.OutlineVariant
 )
 
 @Composable
 fun OpenMDMAgentTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    darkTheme: Boolean = true, // Dark first: kiosk screens are often in dim places
+    dynamicColor: Boolean = false, // Disable dynamic color to maintain brand identity
     content: @Composable () -> Unit
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
+    // Always use the agent palette, never dynamic color
+    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
 
     MaterialTheme(
         colorScheme = colorScheme,

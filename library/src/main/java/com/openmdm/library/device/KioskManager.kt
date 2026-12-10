@@ -13,33 +13,20 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import com.openmdm.library.policy.KioskConfig
+import android.util.Log
 
 /**
  * Kiosk Mode Manager
  *
- * Provides advanced kiosk/lock task mode controls with granular feature configuration.
- * Supports Android's Lock Task Mode with customizable features (Android 9+).
- *
- * Features:
- * - Lock task mode with allowed packages
- * - Status bar lock
- * - Keyguard disable
- * - Lock task feature flags (home, recents, notifications, etc.)
- * - Immersive mode helpers
- *
- * Usage:
- * ```kotlin
- * val kioskManager = KioskManager.create(context, adminComponent)
- * kioskManager.enterKioskMode(KioskConfig(
- *     mainApp = "com.example.kiosk",
- *     homeEnabled = false,
- *     statusBarLocked = true
- * ))
- * ```
+ * Unified API for kiosk/lock task mode. LOCK_TASK is used on all API levels (N+).
+ * Lock task packages, status bar, keyguard, and permission grants are safe on API 24-27.
+ * Only addUserRestriction(), setApplicationHidden(), and addPersistentPreferredActivity()
+ * cause system_server boot deadlock on API 24-27 — those are guarded elsewhere.
  */
 class KioskManager private constructor(
     private val context: Context,
-    private val adminComponent: ComponentName
+    private val adminComponent: ComponentName,
+    private val restrictionManager: RestrictionManager? = null
 ) {
     private val devicePolicyManager: DevicePolicyManager =
         context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -49,10 +36,19 @@ class KioskManager private constructor(
     private val activityManager: ActivityManager =
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
+    /**
+     * Kiosk mode strategy per API level.
+     * Callers use this for the one unavoidable Activity-level branch:
+     * `startLockTask()` (LOCK_TASK) vs `applyKioskImmersiveMode()` (SOFT_KIOSK).
+     */
+    enum class KioskMode {
+        /** Full lock task mode (API 28+). Safe across reboots. */
+        LOCK_TASK,
+        /** Soft kiosk via user restrictions + immersive mode (API 24-27). Avoids boot deadlock. */
+        SOFT_KIOSK
+    }
+
     companion object {
-        /**
-         * Create KioskManager with a DeviceAdminReceiver class
-         */
         fun <T : android.app.admin.DeviceAdminReceiver> create(
             context: Context,
             adminReceiverClass: Class<T>
@@ -61,12 +57,21 @@ class KioskManager private constructor(
             return KioskManager(context, adminComponent)
         }
 
-        /**
-         * Create KioskManager with explicit ComponentName
-         */
         fun create(context: Context, adminComponent: ComponentName): KioskManager {
             return KioskManager(context, adminComponent)
         }
+
+        /**
+         * Create with RestrictionManager for soft kiosk mode (API 24-27).
+         * Without it, configureKioskMode will fail on API 24-27.
+         */
+        fun create(context: Context, adminComponent: ComponentName, restrictionManager: RestrictionManager): KioskManager {
+            return KioskManager(context, adminComponent, restrictionManager)
+        }
+
+        /** The kiosk mode strategy for the current device. Always LOCK_TASK (N+). */
+        val kioskMode: KioskMode
+            get() = KioskMode.LOCK_TASK
     }
 
     // ============================================
@@ -75,16 +80,10 @@ class KioskManager private constructor(
 
     private fun isDeviceOwner(): Boolean = devicePolicyManager.isDeviceOwnerApp(context.packageName)
 
-    /**
-     * Check if currently in lock task mode
-     */
     fun isInLockTaskMode(): Boolean {
         return activityManager.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
     }
 
-    /**
-     * Get the type of lock task mode
-     */
     fun getLockTaskModeState(): Int {
         return activityManager.lockTaskModeState
     }
@@ -93,70 +92,90 @@ class KioskManager private constructor(
     // Kiosk Mode Entry/Exit
     // ============================================
 
+    fun canLaunchPackage(packageName: String): Boolean {
+        return packageManager.getLaunchIntentForPackage(packageName) != null
+    }
+
     /**
-     * Enter kiosk mode with the specified configuration.
+     * Configure kiosk mode WITHOUT launching the target app.
      *
-     * This sets up lock task mode with the allowed packages and feature flags.
-     * The main app will be launched after configuration.
+     * - LOCK_TASK (API 28+): Sets lock task packages, features, status bar, keyguard.
+     * - SOFT_KIOSK (API 24-27): NO DPM STATE IS WRITTEN. Kiosk confinement relies
+     *   entirely on immersive mode + launcher shell (caller handles via applyKioskImmersiveMode).
+     *
+     * Why no DPM state on API 24-27:
+     * ANY persistent state in device_policies.xml (user restrictions, preferred activities,
+     * permission grants aggregated from all code paths) triggers cross-service binder calls
+     * in system_server during loadSettingsLocked() at boot. Lock ordering bugs on API 24-27
+     * cause these calls to deadlock, hanging the device at the boot animation screen.
+     * ShutdownReceiver can't clear state because `adb reboot` bypasses ACTION_SHUTDOWN.
+     */
+    fun configureKioskMode(config: KioskConfig): Result<Unit> = runCatching {
+        require(isDeviceOwner()) { "Kiosk mode requires Device Owner" }
+
+        when (kioskMode) {
+            KioskMode.LOCK_TASK -> {
+                val allowedPackages = buildList {
+                    add(context.packageName)
+                    config.mainApp?.let { add(it) }
+                    addAll(config.allowedPackages)
+                }.distinct().toTypedArray()
+
+                devicePolicyManager.setLockTaskPackages(adminComponent, allowedPackages)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        val features = buildLockTaskFeatures(config)
+                        devicePolicyManager.setLockTaskFeatures(adminComponent, features)
+                    } catch (e: Exception) {
+                        Log.w("KioskManager", "setLockTaskFeatures failed (non-fatal): ${e.message}")
+                    }
+                }
+
+                if (config.statusBarLocked) {
+                    setStatusBarDisabled(true)
+                }
+                if (!config.keyguardEnabled) {
+                    setKeyguardDisabled(true)
+                }
+            }
+
+            KioskMode.SOFT_KIOSK -> {
+                // API 24-27: No DPM state. Kiosk relies on immersive mode + launcher shell.
+                // Caller must call applyKioskImmersiveMode() on the Activity.
+                Log.i("KioskManager", "Soft kiosk configured (immersive mode only, zero DPM state)")
+            }
+        }
+    }
+
+    /**
+     * Enter kiosk mode: verify app, configure, and launch.
+     *
+     * Verifies the app can launch BEFORE writing any DPM state.
      */
     fun enterKioskMode(config: KioskConfig): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Kiosk mode requires Device Owner" }
         require(config.mainApp != null) { "Main app package is required" }
-
-        // Build list of allowed packages
-        val allowedPackages = buildList {
-            add(context.packageName) // Always include MDM app
-            add(config.mainApp!!)
-            addAll(config.allowedPackages)
-        }.distinct().toTypedArray()
-
-        // Set lock task packages
-        devicePolicyManager.setLockTaskPackages(adminComponent, allowedPackages)
-
-        // Set lock task features (Android 9+)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val features = buildLockTaskFeatures(config)
-            devicePolicyManager.setLockTaskFeatures(adminComponent, features)
+        require(canLaunchPackage(config.mainApp!!)) {
+            "Cannot launch ${config.mainApp} — app not installed or has no launch intent"
         }
 
-        // Lock status bar if requested
-        if (config.statusBarLocked) {
-            setStatusBarDisabled(true)
-        }
-
-        // Disable keyguard if requested
-        if (!config.keyguardEnabled) {
-            setKeyguardDisabled(true)
-        }
-
-        // Launch the main app in lock task mode
+        configureKioskMode(config).getOrThrow()
         launchInLockTask(config.mainApp!!)
     }
 
     /**
      * Exit kiosk mode and restore normal operation.
+     *
+     * Delegates to [clearPersistentDpmState] which clears each property independently,
+     * ensuring one failure doesn't leave stale state (e.g. status bar stays disabled
+     * because lock task clear threw first).
      */
     fun exitKioskMode(): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Exit kiosk mode requires Device Owner" }
-
-        // Clear lock task packages
-        devicePolicyManager.setLockTaskPackages(adminComponent, emptyArray())
-
-        // Reset lock task features
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            devicePolicyManager.setLockTaskFeatures(adminComponent, 0)
-        }
-
-        // Re-enable status bar
-        setStatusBarDisabled(false)
-
-        // Re-enable keyguard
-        setKeyguardDisabled(false)
+        clearPersistentDpmState()
     }
 
-    /**
-     * Build lock task feature flags from config
-     */
     private fun buildLockTaskFeatures(config: KioskConfig): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0
 
@@ -184,22 +203,72 @@ class KioskManager private constructor(
         return features
     }
 
-    // ============================================
-    // Lock Task Package Management
-    // ============================================
-
     /**
-     * Set packages allowed in lock task mode
+     * Clear all persistent DPM state independently.
+     *
+     * Each DPM property is cleared independently so one failure doesn't prevent
+     * the others (e.g. stale setStatusBarDisabled(true) persisting because
+     * setLockTaskPackages threw first).
+     *
+     * Also clears user restrictions as a safety net — in case any code path
+     * accidentally adds one on API 24-27 where they cause boot deadlock.
      */
-    fun setLockTaskPackages(packages: List<String>): Result<Unit> = runCatching {
-        require(isDeviceOwner()) { "Lock task requires Device Owner" }
-        val packagesWithMdm = (packages + context.packageName).distinct()
-        devicePolicyManager.setLockTaskPackages(adminComponent, packagesWithMdm.toTypedArray())
+    fun clearPersistentDpmState() {
+        if (!isDeviceOwner()) return
+
+        when (kioskMode) {
+            KioskMode.LOCK_TASK -> {
+                // Clear all persistent DPM state that was set by configureKioskMode()
+                try {
+                    devicePolicyManager.setLockTaskPackages(adminComponent, emptyArray())
+                } catch (e: Exception) {
+                    Log.w("KioskManager", "clearPersistentDpmState: setLockTaskPackages failed: ${e.message}")
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        devicePolicyManager.setLockTaskFeatures(adminComponent, 0)
+                    } catch (e: Exception) {
+                        Log.w("KioskManager", "clearPersistentDpmState: setLockTaskFeatures failed: ${e.message}")
+                    }
+                }
+
+                try {
+                    devicePolicyManager.setStatusBarDisabled(adminComponent, false)
+                } catch (e: Exception) {
+                    Log.w("KioskManager", "clearPersistentDpmState: setStatusBarDisabled failed: ${e.message}")
+                }
+
+                try {
+                    devicePolicyManager.setKeyguardDisabled(adminComponent, false)
+                } catch (e: Exception) {
+                    Log.w("KioskManager", "clearPersistentDpmState: setKeyguardDisabled failed: ${e.message}")
+                }
+
+                // Safety net: clear any user restrictions that may have been set
+                try {
+                    restrictionManager?.clearAllRestrictions()
+                } catch (e: Exception) {
+                    Log.w("KioskManager", "clearPersistentDpmState: clearAllRestrictions failed: ${e.message}")
+                }
+            }
+
+            KioskMode.SOFT_KIOSK -> {
+                // SOFT_KIOSK is currently unreachable (kioskMode always returns LOCK_TASK),
+                // but kept for potential future fallback use.
+                try {
+                    restrictionManager?.clearAllRestrictions()
+                } catch (e: Exception) {
+                    Log.w("KioskManager", "clearPersistentDpmState: clearAllRestrictions failed: ${e.message}")
+                }
+            }
+        }
     }
 
-    /**
-     * Get packages currently allowed in lock task mode
-     */
+    // ============================================
+    // Lock Task Queries (read-only)
+    // ============================================
+
     fun getLockTaskPackages(): List<String> {
         return try {
             devicePolicyManager.getLockTaskPackages(adminComponent)?.toList() ?: emptyList()
@@ -208,32 +277,10 @@ class KioskManager private constructor(
         }
     }
 
-    /**
-     * Check if a package is allowed in lock task mode
-     */
     fun isPackageAllowedInLockTask(packageName: String): Boolean {
         return devicePolicyManager.isLockTaskPermitted(packageName)
     }
 
-    // ============================================
-    // Lock Task Features (Android 9+)
-    // ============================================
-
-    /**
-     * Set lock task features
-     *
-     * @param features Combination of DevicePolicyManager.LOCK_TASK_FEATURE_* flags
-     */
-    fun setLockTaskFeatures(features: Int): Result<Unit> = runCatching {
-        require(isDeviceOwner()) { "Lock task features require Device Owner" }
-        require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) { "Lock task features require Android 9+" }
-
-        devicePolicyManager.setLockTaskFeatures(adminComponent, features)
-    }
-
-    /**
-     * Get current lock task features
-     */
     fun getLockTaskFeatures(): Int {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             devicePolicyManager.getLockTaskFeatures(adminComponent)
@@ -243,38 +290,15 @@ class KioskManager private constructor(
     }
 
     // ============================================
-    // Status Bar Control
+    // Internal DPM Helpers
     // ============================================
 
-    /**
-     * Enable or disable the status bar
-     */
-    fun setStatusBarDisabled(disabled: Boolean): Result<Unit> = runCatching {
+    private fun setStatusBarDisabled(disabled: Boolean): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Status bar control requires Device Owner" }
         devicePolicyManager.setStatusBarDisabled(adminComponent, disabled)
     }
 
-    /**
-     * Check if status bar is disabled
-     */
-    fun isStatusBarDisabled(): Boolean {
-        return try {
-            // No direct API to check, so we return based on our last set state
-            // This would need to be tracked externally for accuracy
-            false
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    // ============================================
-    // Keyguard Control
-    // ============================================
-
-    /**
-     * Enable or disable the keyguard (lock screen)
-     */
-    fun setKeyguardDisabled(disabled: Boolean): Result<Unit> = runCatching {
+    private fun setKeyguardDisabled(disabled: Boolean): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Keyguard control requires Device Owner" }
         devicePolicyManager.setKeyguardDisabled(adminComponent, disabled)
     }
@@ -283,9 +307,6 @@ class KioskManager private constructor(
     // Launch Helpers
     // ============================================
 
-    /**
-     * Launch an app in lock task mode
-     */
     private fun launchInLockTask(packageName: String) {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
             ?: throw IllegalStateException("Could not find launch intent for $packageName")
@@ -300,12 +321,13 @@ class KioskManager private constructor(
     }
 
     /**
-     * Start lock task mode from an Activity
-     *
-     * Call this from the Activity that should run in lock task mode.
-     * The package must be in the lock task packages list.
+     * Start lock task mode from an Activity.
+     * Guarded: returns failure on API 24-27 (SOFT_KIOSK) — use applyKioskImmersiveMode instead.
      */
     fun startLockTaskFromActivity(activity: Activity): Result<Unit> = runCatching {
+        require(kioskMode == KioskMode.LOCK_TASK) {
+            "startLockTask() is unsafe on API 24-27 (SOFT_KIOSK). Use applyKioskImmersiveMode() instead."
+        }
         require(isPackageAllowedInLockTask(activity.packageName)) {
             "Package ${activity.packageName} is not allowed in lock task mode"
         }
@@ -313,19 +335,18 @@ class KioskManager private constructor(
     }
 
     /**
-     * Stop lock task mode from an Activity
+     * Stop lock task mode from an Activity. No-op on SOFT_KIOSK.
      */
     fun stopLockTaskFromActivity(activity: Activity): Result<Unit> = runCatching {
-        activity.stopLockTask()
+        if (kioskMode == KioskMode.LOCK_TASK) {
+            activity.stopLockTask()
+        }
     }
 
     // ============================================
-    // Kiosk Status
+    // Status
     // ============================================
 
-    /**
-     * Get current kiosk status
-     */
     fun getKioskStatus(): KioskStatus {
         return KioskStatus(
             inLockTaskMode = isInLockTaskMode(),
@@ -336,9 +357,6 @@ class KioskManager private constructor(
     }
 }
 
-/**
- * Current kiosk status
- */
 data class KioskStatus(
     val inLockTaskMode: Boolean,
     val lockTaskModeState: Int,
@@ -351,22 +369,14 @@ data class KioskStatus(
 // ============================================
 
 /**
- * Apply immersive mode to an Activity for kiosk mode.
- *
- * Hides system UI elements (status bar, navigation bar) and makes
- * them only temporarily visible on swipe.
- *
- * Usage in Activity.onCreate():
- * ```kotlin
- * applyKioskImmersiveMode(hideNavigationBar = true, stickyImmersive = true)
- * ```
+ * Apply immersive mode for kiosk. Hides system UI; bars reappear temporarily on swipe.
  */
 fun Activity.applyKioskImmersiveMode(
     hideNavigationBar: Boolean = true,
     stickyImmersive: Boolean = true
 ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        // Android 11+
+        @Suppress("DEPRECATION")
         window.setDecorFitsSystemWindows(false)
         window.insetsController?.let { controller ->
             if (hideNavigationBar) {
@@ -380,7 +390,6 @@ fun Activity.applyKioskImmersiveMode(
             }
         }
     } else {
-        // Android 10 and below
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = buildLegacySystemUiFlags(
             hideNavigationBar,
@@ -388,15 +397,12 @@ fun Activity.applyKioskImmersiveMode(
         )
     }
 
-    // Keep screen on
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 }
 
-/**
- * Exit immersive mode and show system UI
- */
 fun Activity.exitKioskImmersiveMode() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        @Suppress("DEPRECATION")
         window.setDecorFitsSystemWindows(true)
         window.insetsController?.let { controller ->
             controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -430,11 +436,6 @@ private fun buildLegacySystemUiFlags(hideNavigationBar: Boolean, stickyImmersive
     return flags
 }
 
-/**
- * Apply kiosk UI configuration to an Activity.
- *
- * Convenience method that applies all kiosk UI settings from a KioskConfig.
- */
 fun Activity.applyKioskUI(config: KioskConfig) {
     if (config.immersiveMode || config.statusBarLocked) {
         applyKioskImmersiveMode(

@@ -357,6 +357,67 @@ class RestrictionManager private constructor(
     }
 
     /**
+     * Apply boot-safe kiosk preset for API 24-27 (SOFT_KIOSK mode).
+     *
+     * Excludes restrictions that persist across reboot and cannot be reliably
+     * cleared before the next boot (ACTION_SHUTDOWN is not guaranteed on all
+     * reboot paths, e.g. `adb reboot`):
+     *
+     * - DISALLOW_CREATE_WINDOWS: Can interfere with SystemUI window creation
+     *   during boot, potentially causing cascading failures.
+     * - DISALLOW_DEBUGGING_FEATURES: Proactively disables ADB during
+     *   pushUserRestrictions() at boot. Makes recovery impossible if the
+     *   device gets stuck.
+     *
+     * These restrictions ARE safe on API 28+ (LOCK_TASK mode) because lock task
+     * mode provides its own confinement and clearPersistentDpmState() reliably
+     * clears all DPM state.
+     */
+    fun applyBootSafeKioskPreset(): Result<Unit> = runCatching {
+        require(isDeviceOwner()) { "Boot-safe kiosk preset requires Device Owner" }
+
+        // Lockdown restrictions — all are lazy-enforced (runtime checks only),
+        // safe to persist across reboot.
+        val lockdownRestrictions = listOf(
+            UserManager.DISALLOW_INSTALL_APPS,
+            UserManager.DISALLOW_UNINSTALL_APPS,
+            UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            UserManager.DISALLOW_FACTORY_RESET,
+            UserManager.DISALLOW_SAFE_BOOT,
+            // DISALLOW_DEBUGGING_FEATURES excluded — proactively disables ADB
+            UserManager.DISALLOW_USB_FILE_TRANSFER,
+            UserManager.DISALLOW_ADD_USER,
+            UserManager.DISALLOW_REMOVE_USER,
+            UserManager.DISALLOW_MODIFY_ACCOUNTS,
+            UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA
+        )
+
+        lockdownRestrictions.forEach { restriction ->
+            if (isRestrictionSupported(restriction)) {
+                devicePolicyManager.addUserRestriction(adminComponent, restriction)
+            }
+        }
+
+        // Kiosk-specific restrictions — all lazy-enforced, boot-safe.
+        val kioskRestrictions = listOf(
+            UserManager.DISALLOW_CONFIG_WIFI,
+            UserManager.DISALLOW_CONFIG_BLUETOOTH,
+            UserManager.DISALLOW_CONFIG_DATE_TIME,
+            UserManager.DISALLOW_CONFIG_TETHERING,
+            UserManager.DISALLOW_CONFIG_VPN,
+            UserManager.DISALLOW_SET_WALLPAPER,
+            // DISALLOW_CREATE_WINDOWS excluded — can block SystemUI at boot
+            UserManager.DISALLOW_ADJUST_VOLUME
+        )
+
+        kioskRestrictions.forEach { restriction ->
+            if (isRestrictionSupported(restriction)) {
+                devicePolicyManager.addUserRestriction(adminComponent, restriction)
+            }
+        }
+    }
+
+    /**
      * Apply minimal preset - only critical restrictions.
      *
      * Restricts only:

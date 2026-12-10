@@ -71,6 +71,23 @@
             </intent-filter>
         </activity>
 
+        <!-- On-site unlock (1.17+). Exported so the kiosk app can open it with
+             7 taps; the offline code is the gate. Own task so closing it
+             returns to the kiosk app rather than the launcher. -->
+        <activity
+            android:name=".ui.unlock.LocalUnlockActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.openmdm.agent.unlock"
+            android:excludeFromRecents="true"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.OpenMDMAgent">
+            <intent-filter>
+                <action android:name="com.openmdm.agent.action.LOCAL_UNLOCK" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- MDM Service -->
         <service
             android:name=".service.MDMService"
@@ -103,18 +120,32 @@
                 <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
                 <action android:name="android.app.action.DEVICE_ADMIN_DISABLED" />
                 <action android:name="android.app.action.DEVICE_ADMIN_DISABLE_REQUESTED" />
+                <action android:name="android.app.action.PROFILE_PROVISIONING_COMPLETE" />
             </intent-filter>
         </receiver>
 
-        <!-- Boot Receiver -->
+        <!-- Boot Receiver (directBootAware for early boot on API 24-25) -->
         <receiver
             android:name=".receiver.BootReceiver"
+            android:directBootAware="true"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Shutdown Receiver — clears persistent DPM state before any reboot
+             (adb reboot, power button, etc.) so boot doesn't hang. -->
+        <receiver
+            android:name=".receiver.ShutdownReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.ACTION_SHUTDOWN" />
             </intent-filter>
         </receiver>
 
@@ -129,7 +160,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Package Installed Receiver for kiosk auto-launch -->
+        <!-- Package Installed Receiver for auto-launching kiosk app -->
         <receiver
             android:name=".receiver.PackageInstalledReceiver"
             android:enabled="true"
@@ -152,8 +183,10 @@
                 tools:node="remove" />
         </provider>
 
-        <!-- MDM Content Provider for other apps to query enrollment info -->
-        <!-- No permission required - managed apps need to query this freely -->
+        <!-- MDM Content Provider for other apps to query enrollment info.
+             No permission required — enrollment metadata (device_id, server_url,
+             is_enrolled) is non-sensitive and must be queryable by managed apps
+             regardless of signing key (e.g., the kiosk app). -->
         <provider
             android:name=".provider.MDMContentProvider"
             android:authorities="com.openmdm.agent.provider"
@@ -161,11 +194,13 @@
             android:grantUriPermissions="false">
         </provider>
 
-        <!-- MDM Integration Service for app binding (HeadwindMDM-compatible) -->
+        <!-- MDM Integration Service for app binding (HeadwindMDM-compatible).
+             Protected by signature permission. -->
         <service
             android:name=".service.MDMIntegrationService"
             android:enabled="true"
-            android:exported="true">
+            android:exported="true"
+            android:permission="com.openmdm.permission.KIOSK_CONTROL">
             <intent-filter>
                 <!-- OpenMDM connect action -->
                 <action android:name="com.openmdm.action.Connect" />

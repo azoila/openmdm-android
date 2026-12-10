@@ -1,6 +1,9 @@
 package com.openmdm.agent.ui.launcher
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,11 +24,15 @@ import com.openmdm.agent.ui.launcher.model.LauncherAppInfo
 import com.openmdm.agent.ui.launcher.model.LauncherEvent
 import com.openmdm.agent.ui.launcher.model.LauncherScreenState
 import com.openmdm.agent.ui.launcher.model.LauncherUiState
+import com.openmdm.agent.kiosk.KioskApps
+import com.openmdm.agent.ui.launcher.model.KioskAppInstallStatus
 import com.openmdm.agent.util.DeviceInfoCollector
+import com.openmdm.agent.util.DeviceOwnerManager
 import com.openmdm.library.policy.LauncherConfig
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +51,10 @@ import javax.inject.Inject
  * ViewModel for the MDM Launcher screen.
  *
  * Manages enrollment, app loading, filtering based on policy, and app launching.
- * Implements an enrollment-first flow: device must be enrolled before showing launcher content.
+ * Implements an enrollment-first flow with kiosk app installation status tracking:
+ * 1. Device enrollment
+ * 2. Kiosk app download/installation status
+ * 3. Launcher with allowed apps
  *
  * Uses Clean Architecture with Use Cases:
  * - [EnrollDeviceUseCase] for enrollment logic
@@ -60,7 +70,8 @@ class LauncherViewModel @Inject constructor(
     private val enrollDeviceUseCase: EnrollDeviceUseCase,
     private val loadLauncherAppsUseCase: LoadLauncherAppsUseCase,
     private val launchAppUseCase: LaunchAppUseCase,
-    private val deviceInfoCollector: DeviceInfoCollector
+    private val deviceInfoCollector: DeviceInfoCollector,
+    private val deviceOwnerManager: DeviceOwnerManager
 ) : ViewModel() {
 
     /** Screen state for enrollment-first flow */
@@ -71,18 +82,82 @@ class LauncherViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(LauncherUiState())
     val uiState: StateFlow<LauncherUiState> = _uiState.asStateFlow()
 
+    /** Current kiosk app installation status */
+    private val _kioskAppInstallStatus = MutableStateFlow<KioskAppInstallStatus>(KioskAppInstallStatus.Waiting)
+
     private val _events = MutableSharedFlow<LauncherEvent>()
     val events = _events.asSharedFlow()
 
     private var launcherConfig: LauncherConfig? = null
     private val gson = Gson()
+    private var kioskAppCheckJob: kotlinx.coroutines.Job? = null
+    private var deviceOwnerCheckJob: kotlinx.coroutines.Job? = null
 
     companion object {
         private const val TAG = "LauncherViewModel"
+
+        // Check interval for the kiosk app installation
+        private const val KIOSK_APP_CHECK_INTERVAL_MS = 3000L
+
+        // Check interval for device owner status
+        private const val DEVICE_OWNER_CHECK_INTERVAL_MS = 3000L
     }
 
     init {
         observeEnrollmentState()
+    }
+
+    private val kioskApps = KioskApps.configured
+
+    private fun isKioskAppInstalled(): Boolean = kioskApps.isInstalled(context.packageManager)
+
+    private fun getInstalledKioskAppPackage(): String? = kioskApps.installed(context.packageManager)
+
+    /**
+     * Get LauncherAppInfo for the kiosk app if installed.
+     */
+    private fun getKioskAppInfo(): LauncherAppInfo? {
+        val packageName = getInstalledKioskAppPackage() ?: return null
+        val pm = context.packageManager
+
+        return try {
+            val appInfo = pm.getApplicationInfo(packageName, 0)
+            val label = pm.getApplicationLabel(appInfo).toString()
+            val icon = pm.getApplicationIcon(packageName)
+
+            LauncherAppInfo(
+                packageName = packageName,
+                label = label,
+                iconDrawable = icon
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to get kiosk app info", e)
+            null
+        }
+    }
+
+    /**
+     * Start periodic checking for the kiosk app installation.
+     */
+    private fun startKioskAppInstallationCheck() {
+        kioskAppCheckJob?.cancel()
+        kioskAppCheckJob = viewModelScope.launch {
+            while (true) {
+                if (isKioskAppInstalled()) {
+                    Log.d(TAG, "Kiosk app detected as installed")
+                    _kioskAppInstallStatus.value = KioskAppInstallStatus.Installed
+                    _screenState.value = LauncherScreenState.KioskAppStatus(
+                        status = KioskAppInstallStatus.Installed,
+                        kioskApp = getKioskAppInfo()
+                    )
+                    // Wait a moment then transition to launcher
+                    delay(2000)
+                    loadApps()
+                    break
+                }
+                delay(KIOSK_APP_CHECK_INTERVAL_MS)
+            }
+        }
     }
 
     /**
@@ -124,6 +199,47 @@ class LauncherViewModel @Inject constructor(
     }
 
     /**
+     * Set OpenMDM as the default launcher immediately when Device Owner is confirmed.
+     * This locks the HOME button to OpenMDM before enrollment, mirroring HMDM's
+     * setDefaultLauncherEarly() behavior.
+     */
+    private fun setAsDefaultLauncherEarly() {
+        if (deviceOwnerManager.isDeviceOwner()) {
+            val launcherActivity = ComponentName(context, LauncherActivity::class.java)
+            val result = deviceOwnerManager.getLauncherManager().setAsDefaultLauncher(launcherActivity)
+            if (result.isSuccess) {
+                Log.i(TAG, "Set OpenMDM as default launcher early (Device Owner confirmed)")
+            } else {
+                Log.w(TAG, "Failed to set default launcher early: ${result.exceptionOrNull()?.message}")
+            }
+        }
+    }
+
+    /**
+     * Periodically check if Device Owner has been activated.
+     * Automatically updates the enrollment screen when it becomes active.
+     */
+    private fun startDeviceOwnerCheck() {
+        deviceOwnerCheckJob?.cancel()
+        deviceOwnerCheckJob = viewModelScope.launch {
+            while (true) {
+                delay(DEVICE_OWNER_CHECK_INTERVAL_MS)
+                if (deviceOwnerManager.isDeviceOwner()) {
+                    Log.d(TAG, "Device Owner detected, updating enrollment screen")
+                    setAsDefaultLauncherEarly()
+                    _screenState.update {
+                        (it as? LauncherScreenState.Enrollment)?.copy(
+                            isDeviceOwner = true,
+                            errorMessage = null
+                        ) ?: it
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    /**
      * Observe enrollment state and update screen state accordingly.
      */
     private fun observeEnrollmentState() {
@@ -132,7 +248,17 @@ class LauncherViewModel @Inject constructor(
                 when {
                     !state.isEnrolled -> {
                         // Not enrolled - show enrollment screen
-                        _screenState.value = LauncherScreenState.Enrollment()
+                        kioskAppCheckJob?.cancel()
+                        val isOwner = deviceOwnerManager.isDeviceOwner()
+                        _screenState.value = LauncherScreenState.Enrollment(
+                            isDeviceOwner = isOwner
+                        )
+                        if (!isOwner) {
+                            startDeviceOwnerCheck()
+                        } else {
+                            deviceOwnerCheckJob?.cancel()
+                            setAsDefaultLauncherEarly()
+                        }
                     }
                     state.policyVersion == null -> {
                         // Enrolled but no policy yet - fetch it
@@ -140,11 +266,29 @@ class LauncherViewModel @Inject constructor(
                         fetchInitialPolicy(state)
                     }
                     else -> {
-                        // Enrolled with policy - show launcher
-                        loadApps()
+                        // Enrolled with policy - check if the kiosk app is installed
+                        checkKioskAppAndShowAppropriateScreen()
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Check if the kiosk app is installed and show appropriate screen.
+     */
+    private fun checkKioskAppAndShowAppropriateScreen() {
+        if (kioskApps.packages.isEmpty() || isKioskAppInstalled()) {
+            // No kiosk app configured, or it is installed - go directly to launcher
+            loadApps()
+        } else {
+            // Kiosk app not installed - show waiting screen and start checking
+            _kioskAppInstallStatus.value = KioskAppInstallStatus.Waiting
+            _screenState.value = LauncherScreenState.KioskAppStatus(
+                status = KioskAppInstallStatus.Waiting,
+                kioskApp = null
+            )
+            startKioskAppInstallationCheck()
         }
     }
 
@@ -153,6 +297,17 @@ class LauncherViewModel @Inject constructor(
      */
     fun enroll(deviceCode: String) {
         viewModelScope.launch {
+            // Block enrollment if not device owner
+            if (!deviceOwnerManager.isDeviceOwner()) {
+                _screenState.update {
+                    (it as? LauncherScreenState.Enrollment)?.copy(
+                        isDeviceOwner = false,
+                        errorMessage = "Device Owner é necessário para o cadastro"
+                    ) ?: it
+                }
+                return@launch
+            }
+
             // Update state to show enrolling
             _screenState.update {
                 (it as? LauncherScreenState.Enrollment)?.copy(
@@ -172,7 +327,7 @@ class LauncherViewModel @Inject constructor(
                         _screenState.update {
                             (it as? LauncherScreenState.Enrollment)?.copy(
                                 isEnrolling = false,
-                                errorMessage = error.message ?: "Enrollment failed"
+                                errorMessage = error.message ?: "Falha no cadastro"
                             ) ?: it
                         }
                     }
@@ -181,7 +336,7 @@ class LauncherViewModel @Inject constructor(
                 _screenState.update {
                     (it as? LauncherScreenState.Enrollment)?.copy(
                         isEnrolling = false,
-                        errorMessage = e.message ?: "Enrollment failed"
+                        errorMessage = e.message ?: "Falha no cadastro"
                     ) ?: it
                 }
             }
@@ -218,8 +373,14 @@ class LauncherViewModel @Inject constructor(
             )
 
             val response = mdmApi.heartbeat("Bearer ${state.token}", request)
-            if (response.isSuccessful) {
-                response.body()?.policyUpdate?.let { policy ->
+            // Unwrap the agent-protocol v2 envelope. Anything other than
+            // a happy-path response falls through to the "default" policy
+            // so the launcher can still render.
+            val data = if (response.isSuccessful && response.body()?.action == "none")
+                response.body()?.data
+            else null
+            if (data != null) {
+                data.policyUpdate?.let { policy ->
                     enrollmentRepository.updatePolicyVersion(policy.version ?: "1")
                     // Also save policy settings for launcher filtering
                     val settingsJson = gson.toJson(policy.settings)
@@ -227,7 +388,7 @@ class LauncherViewModel @Inject constructor(
                     Log.d(TAG, "Saved policy settings from heartbeat: ${policy.settings}")
                 }
                 // If no policy update but successful, still allow launcher
-                if (response.body()?.policyUpdate == null) {
+                if (data.policyUpdate == null) {
                     enrollmentRepository.updatePolicyVersion("default")
                 }
             } else {
@@ -299,7 +460,7 @@ class LauncherViewModel @Inject constructor(
                     onFailure = { error ->
                         val newState = _uiState.value.copy(
                             isLoading = false,
-                            errorMessage = error.message ?: "Failed to load apps"
+                            errorMessage = error.message ?: "Falha ao carregar aplicativos"
                         )
                         _uiState.value = newState
 
@@ -310,7 +471,7 @@ class LauncherViewModel @Inject constructor(
             } catch (e: Exception) {
                 val newState = _uiState.value.copy(
                     isLoading = false,
-                    errorMessage = e.message ?: "Failed to load apps"
+                    errorMessage = e.message ?: "Falha ao carregar aplicativos"
                 )
                 _uiState.value = newState
 
@@ -361,6 +522,110 @@ class LauncherViewModel @Inject constructor(
     }
 
     /**
+     * Launch the kiosk app.
+     */
+    fun launchKioskApp() {
+        val packageName = getInstalledKioskAppPackage()
+        if (packageName != null) {
+            try {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launchIntent)
+                    Log.d(TAG, "Launched kiosk app: $packageName")
+                } else {
+                    Log.e(TAG, "No launch intent for $packageName")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to launch kiosk app", e)
+            }
+        } else {
+            Log.e(TAG, "Kiosk app not installed")
+        }
+    }
+
+    /**
+     * Retry the kiosk app installation by triggering a heartbeat to get pending commands.
+     */
+    fun retryKioskAppInstall() {
+        viewModelScope.launch {
+            _kioskAppInstallStatus.value = KioskAppInstallStatus.Waiting
+            _screenState.value = LauncherScreenState.KioskAppStatus(
+                status = KioskAppInstallStatus.Waiting,
+                kioskApp = null
+            )
+
+            // Trigger heartbeat to get any pending install commands
+            val state = mdmRepository.getEnrollmentState()
+            if (state.isEnrolled && state.token != null) {
+                withContext(Dispatchers.IO) {
+                    fetchInitialPolicy(state)
+                }
+            }
+
+            // Restart the kiosk app check
+            startKioskAppInstallationCheck()
+        }
+    }
+
+    /**
+     * Update the kiosk app download progress.
+     * Called by MDMService when receiving download progress updates.
+     */
+    fun updateKioskAppDownloadProgress(progress: Int, downloadedBytes: Long, totalBytes: Long) {
+        val status = KioskAppInstallStatus.Downloading(progress, totalBytes, downloadedBytes)
+        _kioskAppInstallStatus.value = status
+        _screenState.value = LauncherScreenState.KioskAppStatus(
+            status = status,
+            kioskApp = null
+        )
+    }
+
+    /**
+     * Update the kiosk app installation progress.
+     * Called by MDMService when installation starts/progresses.
+     */
+    fun updateKioskAppInstallProgress(progress: Int) {
+        val status = KioskAppInstallStatus.Installing(progress)
+        _kioskAppInstallStatus.value = status
+        _screenState.value = LauncherScreenState.KioskAppStatus(
+            status = status,
+            kioskApp = null
+        )
+    }
+
+    /**
+     * Notify that the kiosk app installation completed.
+     * Called by MDMService when installation finishes.
+     */
+    fun notifyKioskAppInstalled() {
+        _kioskAppInstallStatus.value = KioskAppInstallStatus.Installed
+        _screenState.value = LauncherScreenState.KioskAppStatus(
+            status = KioskAppInstallStatus.Installed,
+            kioskApp = getKioskAppInfo()
+        )
+
+        // Transition to launcher after a short delay
+        viewModelScope.launch {
+            delay(2000)
+            loadApps()
+        }
+    }
+
+    /**
+     * Notify that the kiosk app installation failed.
+     * Called by MDMService when installation fails.
+     */
+    fun notifyKioskAppInstallFailed(message: String, isDownloadError: Boolean = false) {
+        val status = KioskAppInstallStatus.Error(message, isDownloadError)
+        _kioskAppInstallStatus.value = status
+        _screenState.value = LauncherScreenState.KioskAppStatus(
+            status = status,
+            kioskApp = null
+        )
+    }
+
+    /**
      * Show blocked app overlay.
      */
     fun showBlockedOverlay(packageName: String) {
@@ -408,5 +673,11 @@ class LauncherViewModel @Inject constructor(
      */
     fun isAppAllowed(packageName: String): Boolean {
         return launchAppUseCase.isAppAllowed(packageName, launcherConfig)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        kioskAppCheckJob?.cancel()
+        deviceOwnerCheckJob?.cancel()
     }
 }

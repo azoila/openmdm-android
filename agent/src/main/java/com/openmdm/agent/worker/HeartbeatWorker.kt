@@ -1,15 +1,13 @@
 package com.openmdm.agent.worker
 
 import android.content.Context
-import android.content.Intent
-import android.os.Build
 import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import com.google.gson.Gson
 import com.openmdm.agent.data.*
-import com.openmdm.agent.service.MDMService
+import com.openmdm.agent.telemetry.AgentTelemetryHolder
+import com.openmdm.agent.unlock.LocalUnlockManager
 import com.openmdm.agent.util.DeviceInfoCollector
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
@@ -21,7 +19,7 @@ import java.util.*
  * WorkManager worker for periodic heartbeat sending.
  *
  * Features:
- * - Runs periodically (default 15 minutes - WorkManager minimum)
+ * - Runs periodically (default 1 minute)
  * - Survives process death and device reboot
  * - Automatic exponential backoff retry on failure
  * - Network constraint ensures heartbeat only when connected
@@ -32,7 +30,8 @@ class HeartbeatWorker @AssistedInject constructor(
     @Assisted workerParams: WorkerParameters,
     private val mdmApi: MDMApi,
     private val mdmRepository: MDMRepository,
-    private val deviceInfoCollector: DeviceInfoCollector
+    private val deviceInfoCollector: DeviceInfoCollector,
+    private val localUnlockManager: LocalUnlockManager
 ) : CoroutineWorker(appContext, workerParams) {
 
     companion object {
@@ -98,44 +97,143 @@ class HeartbeatWorker @AssistedInject constructor(
             isEncrypted = deviceInfo.isEncrypted,
             screenLockEnabled = deviceInfo.screenLockEnabled,
             agentVersion = deviceInfo.agentVersion,
-            policyVersion = state.policyVersion
+            policyVersion = state.policyVersion,
+            localUnlockActive = localUnlockManager.session.value != null,
+            localUnlockKeyId = localUnlockManager.keyIdForHeartbeat()
         )
 
+        AgentTelemetryHolder.event(
+            "heartbeat_sent",
+            mapOf("device_id" to state.deviceId, "attempt" to (runAttemptCount + 1)),
+        )
         val response = mdmApi.heartbeat("Bearer ${state.token}", request)
 
-        return if (response.isSuccessful) {
-            Log.i(TAG, "Heartbeat successful")
-            mdmRepository.updateLastSync()
-
-            response.body()?.let { body ->
-                // Process pending commands via service
-                body.pendingCommands?.forEach { command ->
-                    processCommandViaService(command, state.token)
-                }
-
-                // Handle policy update
-                body.policyUpdate?.let { policy ->
-                    policy.version?.let { mdmRepository.updatePolicyVersion(it) }
-                    // Policy application is handled by MDMService
-                }
-            }
-
-            Result.success()
-        } else if (response.code() == 401) {
-            Log.w(TAG, "Token expired, attempting refresh")
-            if (refreshToken()) {
-                // Retry heartbeat with new token
+        // Transport-level failures: HTTP 5xx, network glitches, 4xx from
+        // something other than the wire protocol (a misconfigured LB, etc.).
+        // Application-level outcomes flow through the envelope below.
+        if (!response.isSuccessful) {
+            return if (response.code() in 500..599) {
+                Log.w(TAG, "Server error ${response.code()}, will retry")
+                AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "http_5xx", "code" to response.code()))
                 Result.retry()
             } else {
-                Log.e(TAG, "Token refresh failed")
-                Result.failure()
+                Log.e(TAG, "Heartbeat transport error ${response.code()}")
+                AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "http_other", "code" to response.code()))
+                // Transport errors are NEVER a reason to wipe state.
+                Result.retry()
             }
-        } else if (response.code() in 500..599) {
-            Log.w(TAG, "Server error ${response.code()}, will retry")
-            Result.retry()
-        } else {
-            Log.e(TAG, "Heartbeat failed with code ${response.code()}")
-            Result.failure()
+        }
+
+        val envelope = response.body()
+        if (envelope == null) {
+            Log.w(TAG, "Heartbeat: empty envelope body")
+            AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "empty_body"))
+            return Result.retry()
+        }
+
+        // Agent wire-protocol v2: one handler per `action`.
+        return when (envelope.action) {
+            "none" -> {
+                // Happy path. `ok` is guaranteed true when action=none.
+                Log.i(TAG, "Heartbeat successful")
+                AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "ok"))
+                mdmRepository.updateLastSync()
+                mdmRepository.resetConsecutiveAuthErrors()
+
+                envelope.data?.let { body ->
+                    body.tokenRenewal?.let { renewal ->
+                        mdmRepository.updateToken(renewal.token, renewal.expiresAt)
+                        Log.i(TAG, "Token renewed via heartbeat")
+                    }
+                    localUnlockManager.onHeartbeatKey(body.localUnlockKey)
+                    body.pendingCommands?.forEach { command ->
+                        processCommandViaService(command, state.token)
+                    }
+                    body.policyUpdate?.let { policy ->
+                        policy.version?.let { mdmRepository.updatePolicyVersion(it) }
+                    }
+
+                    // Reconcile sticky settings (maintenance_mode, etc.)
+                    // from server desired_state. The server's heartbeat-
+                    // guard middleware populates these fields. Failing to
+                    // reconcile must never break the heartbeat — wrap.
+                    val desired = body.desiredState
+                    val desiredVersion = body.desiredStateVersion
+                    if (desired != null && desiredVersion != null) {
+                        try {
+                            val applied = mdmRepository.reconcileDesiredState(desired, desiredVersion)
+                            if (applied) {
+                                AgentTelemetryHolder.event(
+                                    "desired_state_applied",
+                                    mapOf("version" to desiredVersion),
+                                )
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to reconcile desired_state: ${e.message}", e)
+                            AgentTelemetryHolder.event(
+                                "desired_state_apply_failed",
+                                mapOf("version" to desiredVersion, "error" to (e.message ?: "?")),
+                            )
+                        }
+                    }
+                }
+
+                // On-site unlock events queued while the server was unreachable.
+                try {
+                    localUnlockManager.flushPendingEvents(state.token)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to flush local unlock events: ${e.message}")
+                }
+
+                Result.success()
+            }
+
+            "reauth" -> {
+                // Server says our token is no good. Refresh and retry.
+                // Do NOT touch local enrollment state.
+                Log.w(TAG, "Heartbeat reauth: ${envelope.message}")
+                AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "reauth"))
+                mdmRepository.incrementConsecutiveAuthErrors()
+                AgentTelemetryHolder.event("token_refresh_attempt")
+                if (refreshToken()) {
+                    AgentTelemetryHolder.event("token_refresh_result", mapOf("result" to "ok"))
+                } else {
+                    AgentTelemetryHolder.event("token_refresh_result", mapOf("result" to "fail"))
+                }
+                Result.retry()
+            }
+
+            "unenroll" -> {
+                // Server says we are gone / blocked. Phase 1 invariant:
+                // the agent NEVER wipes its own state on this signal — we
+                // just retry. Phase 2b will add hardware-identity rebind
+                // here; until then, the only thing that can destroy local
+                // state is an explicit server-signed unenroll command
+                // delivered via the custom command path.
+                Log.w(TAG, "Heartbeat action=unenroll: ${envelope.message} — will retry, NOT wiping state")
+                AgentTelemetryHolder.event(
+                    "heartbeat_result",
+                    mapOf("result" to "unenroll_hint", "message" to envelope.message),
+                )
+                Result.retry()
+            }
+
+            "retry" -> {
+                Log.w(TAG, "Heartbeat action=retry: ${envelope.message}")
+                AgentTelemetryHolder.event("heartbeat_result", mapOf("result" to "retry_hint"))
+                Result.retry()
+            }
+
+            else -> {
+                // Unknown action — be conservative and retry rather than
+                // fail permanently. Surface it so we notice in Crashlytics.
+                Log.w(TAG, "Heartbeat unknown action=${envelope.action}")
+                AgentTelemetryHolder.event(
+                    "heartbeat_result",
+                    mapOf("result" to "unknown_action", "action" to envelope.action),
+                )
+                Result.retry()
+            }
         }
     }
 
@@ -151,8 +249,6 @@ class HeartbeatWorker @AssistedInject constructor(
                 }
                 true
             } else {
-                // Refresh failed - device needs to re-enroll
-                mdmRepository.clearEnrollment()
                 false
             }
         } catch (e: Exception) {
@@ -161,18 +257,13 @@ class HeartbeatWorker @AssistedInject constructor(
         }
     }
 
-    private fun processCommandViaService(command: CommandResponse, token: String) {
+    private suspend fun processCommandViaService(command: CommandResponse, token: String) {
         // For commands received during heartbeat, delegate to MDMService
         // which handles command execution with proper context
-        val intent = Intent(applicationContext, MDMService::class.java).apply {
-            action = MDMService.ACTION_PROCESS_COMMAND
-            putExtra(MDMService.EXTRA_COMMAND, Gson().toJson(command))
+        val intent = android.content.Intent(applicationContext, com.openmdm.agent.service.MDMService::class.java).apply {
+            action = com.openmdm.agent.service.MDMService.ACTION_PROCESS_COMMAND
+            putExtra(com.openmdm.agent.service.MDMService.EXTRA_COMMAND, com.google.gson.Gson().toJson(command))
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            applicationContext.startForegroundService(intent)
-        } else {
-            applicationContext.startService(intent)
-        }
+        applicationContext.startService(intent)
     }
 }
