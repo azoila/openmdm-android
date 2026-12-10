@@ -103,7 +103,7 @@ sealed class LauncherEvent {
 
 /**
  * Top-level screen state for the launcher.
- * Determines which screen to show: Loading, Enrollment, or Launcher.
+ * Determines which screen to show: Loading, Enrollment, KioskAppStatus, or Launcher.
  */
 sealed class LauncherScreenState {
     /** Initial loading state while checking enrollment status */
@@ -118,9 +118,45 @@ sealed class LauncherScreenState {
          * background — the screen shows progress instead of asking for a
          * device code that would race it.
          */
-        val isAutoEnrolling: Boolean = false
+        val isAutoEnrolling: Boolean = false,
+        val isDeviceOwner: Boolean = true
     ) : LauncherScreenState()
 
-    /** Main launcher screen - device is enrolled and ready */
+    /** Kiosk app status screen - shows the kiosk app installation progress */
+    data class KioskAppStatus(
+        val status: KioskAppInstallStatus = KioskAppInstallStatus.Waiting,
+        val kioskApp: LauncherAppInfo? = null
+    ) : LauncherScreenState()
+
+    /** Main launcher screen - device is enrolled and the kiosk app is installed */
     data class Launcher(val uiState: LauncherUiState) : LauncherScreenState()
+}
+
+/**
+ * Status of the kiosk app installation.
+ */
+sealed class KioskAppInstallStatus {
+    /** Waiting for install command from server */
+    data object Waiting : KioskAppInstallStatus()
+
+    /** Downloading APK */
+    data class Downloading(
+        val progress: Int = 0,
+        val totalBytes: Long = 0,
+        val downloadedBytes: Long = 0
+    ) : KioskAppInstallStatus()
+
+    /** Installing APK */
+    data class Installing(
+        val progress: Int = 0
+    ) : KioskAppInstallStatus()
+
+    /** Installation completed successfully */
+    data object Installed : KioskAppInstallStatus()
+
+    /** Installation failed */
+    data class Error(
+        val message: String,
+        val isDownloadError: Boolean = false
+    ) : KioskAppInstallStatus()
 }

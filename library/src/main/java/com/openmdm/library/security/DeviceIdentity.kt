@@ -60,7 +60,7 @@ import java.security.spec.ECGenParameterSpec
  *    sandboxed per-app, so another app on the same device cannot
  *    access the private key without elevating to root. This is the
  *    fallback for devices without a hardware Keymaster — which
- *    includes the ZK-R32D kiosk boards that are the original driver
+ *    includes the low-cost kiosk boards that are the original driver
  *    for this work. A software-backed key is still meaningfully
  *    better than a shared HMAC secret because each device has a
  *    different key, so an APK extraction no longer compromises the

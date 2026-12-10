@@ -101,10 +101,8 @@ class CommandWorker @AssistedInject constructor(
         )
 
         // For non-critical commands, delegate to service
+        // Note: DB status stays PENDING until MDMService actually executes and reports the result
         delegateToService(command)
-
-        // Mark as completed in our database (service will report to server)
-        commandDao.markCompleted(commandId)
 
         Log.i(TAG, "Command $commandId execution delegated to service")
         return Result.success()

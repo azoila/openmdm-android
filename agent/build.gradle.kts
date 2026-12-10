@@ -13,14 +13,13 @@ android {
 
     defaultConfig {
         applicationId = "com.openmdm.agent"
-        minSdk = 26
+        minSdk = 24  // Android 7.0 (Nougat)
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Default to emulator localhost - override via gradle property: -PmdmServerUrl=https://your-server.com/mdm
         buildConfigField("String", "MDM_SERVER_URL", "\"${findProperty("mdmServerUrl") ?: "http://10.0.2.2:3000/mdm"}\"")
         buildConfigField("String", "DEVICE_SECRET", "\"${findProperty("deviceSecret") ?: "change-me-in-production"}\"")
 
@@ -32,15 +31,38 @@ android {
         //
         //   ./gradlew :agent:assembleRelease \
         //       -PmdmServerHost=mdm.example.com \
-        //       -PmdmServerPin="sha256/AbCd...=" \
-        //       -PmdmServerPinBackup="sha256/EfGh...="
+        //       -PmdmServerPins="sha256/AbCd...=,sha256/EfGh...="
+        //
+        // Pin trust anchors (roots), never a leaf or an intermediate: managed
+        // CAs such as AWS ACM rotate both on every renewal, and a fleet that
+        // pinned leaf + intermediate was locked out by one renewal. For ACM,
+        // ServerCertificatePinner.AMAZON_TRUST_ANCHOR_PINS lists the roots.
+        // -PmdmServerPin / -PmdmServerPinBackup still work and are added to
+        // the list.
         buildConfigField("String", "MDM_SERVER_HOST", "\"${findProperty("mdmServerHost") ?: ""}\"")
+        buildConfigField("String", "MDM_SERVER_PINS", "\"${findProperty("mdmServerPins") ?: ""}\"")
         buildConfigField("String", "MDM_SERVER_PIN", "\"${findProperty("mdmServerPin") ?: ""}\"")
         buildConfigField(
             "String",
             "MDM_SERVER_PIN_BACKUP",
             "\"${findProperty("mdmServerPinBackup") ?: ""}\""
         )
+        // Public key (base64 X.509 SPKI, ECDSA P-256) that verifies signed
+        // pinning-override orders sent by FCM (see PinningOverride). Blank
+        // disables the override.
+        buildConfigField("String", "PIN_OVERRIDE_PUBLIC_KEY", "\"${findProperty("mdmPinOverrideKey") ?: ""}\"")
+        // The app(s) this device exists to run, comma-separated, first
+        // installed wins (e.g. a prod package and its staging variant). The
+        // launcher waits for it, opens it, and unenroll removes it. Blank =
+        // plain launcher.
+        // Send manual enrollments as `device_code:<code>` instead of
+        // `manual`, for servers that look the device up by pairing code.
+        buildConfigField(
+            "boolean",
+            "DEVICE_CODE_IN_METHOD",
+            "${findProperty("mdmDeviceCodeInMethod") == "true"}"
+        )
+        buildConfigField("String", "KIOSK_APP_PACKAGES", "\"${findProperty("mdmKioskAppPackages") ?: ""}\"")
     }
 
     // Release signing, driven entirely by environment variables so CI can
@@ -96,6 +118,8 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
+            // Robolectric suites outgrow Gradle's 512 MB test JVM default.
+            all { it.maxHeapSize = "2g" }
         }
     }
 
@@ -146,7 +170,8 @@ dependencies {
     ksp(libs.hilt.work.compiler)
     implementation(libs.hilt.navigation.compose)
 
-    // Firebase
+    // Firebase Cloud Messaging: push-delivered commands
+    implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
 
     // Room Database
@@ -166,7 +191,13 @@ dependencies {
     testImplementation(libs.coroutines.test)
     testImplementation(libs.turbine)
     testImplementation(libs.androidx.test.core)
+    // Behavioural oracles (laws + model + generated histories + calibrations).
+    // Built with Kotlin 2.4: keep our stdlib and skip its metadata check (below).
+    testImplementation("br.com.zoila.oracles:oracles:0.1.0") {
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+    }
     testImplementation(libs.androidx.work.testing)
+    testImplementation(libs.okhttp.mockwebserver)
 
     // Android Instrumentation Testing
     androidTestImplementation(libs.androidx.test.core)
@@ -200,7 +231,8 @@ tasks.matching { task ->
     // Gradle script object reference, which the configuration cache cannot
     // serialize — these Strings and Boolean can be.
     val serverHost = providers.gradleProperty("mdmServerHost").orNull.orEmpty()
-    val serverPin = providers.gradleProperty("mdmServerPin").orNull.orEmpty()
+    val serverPin = listOf("mdmServerPins", "mdmServerPin")
+        .joinToString("") { providers.gradleProperty(it).orNull.orEmpty() }
     val allowUnpinned = providers.gradleProperty("allowUnpinnedRelease").orNull == "true"
 
     doFirst {
@@ -212,9 +244,14 @@ tasks.matching { task ->
         } else if (serverHost.isBlank() || serverPin.isBlank()) {
             throw GradleException(
                 "Release builds require TLS certificate pinning. Pass -PmdmServerHost and " +
-                    "-PmdmServerPin (see ServerCertificatePinner for how to compute the pin), " +
+                    "-PmdmServerPins (see ServerCertificatePinner for how to compute the pin), " +
                     "or -PallowUnpinnedRelease=true to override for an emergency build."
             )
         }
     }
+}
+
+// oracles-kt is compiled with a newer Kotlin than this module; its API is plain enough to read.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    if (name.contains("UnitTest")) compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
 }

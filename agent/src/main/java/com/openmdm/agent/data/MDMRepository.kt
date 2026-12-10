@@ -3,6 +3,7 @@ package com.openmdm.agent.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -79,11 +80,31 @@ class MDMRepository @Inject constructor(
         /** Server-suggested poll interval (seconds) for the polling provider. */
         val POLLING_INTERVAL_SECONDS = intPreferencesKey("polling_interval_seconds")
 
+        /**
+         * Kiosk suspension (maintenance mode): true when an admin has
+         * explicitly suspended kiosk via the exitKiosk command. While
+         * suspended, the KioskBootOrchestrator skips kiosk entry even if the
+         * policy says kioskMode=true. Cleared when enterKiosk is sent or the
+         * device is unenrolled.
+         */
+        val KIOSK_SUSPENDED = booleanPreferencesKey("kiosk_suspended")
+
         /** Consecutive heartbeat auth errors (401/404). Reset to 0 on successful heartbeat. */
         val CONSECUTIVE_AUTH_ERRORS = intPreferencesKey("consecutive_auth_errors")
 
         /** Timestamp (millis) of last auth error. For technician debugging. */
         val LAST_AUTH_ERROR_AT = longPreferencesKey("last_auth_error_at")
+
+        /**
+         * Last desired_state version the agent has applied. Server mutations
+         * to mdm_devices.desired_state increment desired_state_version
+         * monotonically. Agent reconciles only when server version > local
+         * applied version, avoiding redundant local writes on every
+         * heartbeat. Defaults to 0 (matches the server's default for
+         * pristine devices).
+         */
+        val LAST_APPLIED_DESIRED_STATE_VERSION =
+            longPreferencesKey("last_applied_desired_state_version")
     }
 
     override val enrollmentState: Flow<EnrollmentState> = context.dataStore.data.map { preferences ->
@@ -246,10 +267,111 @@ class MDMRepository @Inject constructor(
             preferences.remove(Keys.POLICY_VERSION)
             preferences.remove(Keys.POLICY_SETTINGS)
             preferences.remove(Keys.LAST_SYNC)
+            // Clear the kiosk-suspended flag too. Any future
+            // enrollment starts from a known state rather than
+            // inheriting the last device's suspension.
+            preferences.remove(Keys.KIOSK_SUSPENDED)
         }
         // Clear the backup too — otherwise the next getEnrollmentState call
         // would rehydrate from it and effectively undo the unenroll.
         backupStore.clear()
+    }
+
+    // ============================================
+    // Kiosk Suspension (maintenance mode)
+    // ============================================
+
+    /**
+     * Suspend or resume kiosk mode.
+     *
+     * When suspended, the [com.openmdm.agent.kiosk.KioskBootOrchestrator]
+     * skips kiosk entry even if the policy has kioskMode=true. This
+     * persists across reboots until an explicit enterKiosk command
+     * clears it.
+     */
+    suspend fun setKioskSuspended(suspended: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.KIOSK_SUSPENDED] = suspended
+        }
+        // Clear the backup too — otherwise the next getEnrollmentState call
+        // would rehydrate from it and effectively undo the unenroll.
+        backupStore.clear()
+    }
+
+    /**
+     * Whether kiosk mode has been suspended by an admin (exitKiosk command).
+     */
+    suspend fun isKioskSuspended(): Boolean {
+        return context.dataStore.data.first()[Keys.KIOSK_SUSPENDED] ?: false
+    }
+
+    // ============================================
+    // Desired-state reconciliation
+    // ============================================
+
+    /**
+     * Read the last desired_state version this agent has applied locally.
+     * Defaults to 0 — matches the server's default for fresh devices and
+     * means "no version applied yet" so the next non-zero server version
+     * will trigger reconcile.
+     */
+    suspend fun getLastAppliedDesiredStateVersion(): Long {
+        return context.dataStore.data.first()[Keys.LAST_APPLIED_DESIRED_STATE_VERSION] ?: 0L
+    }
+
+    /**
+     * Stamp the version we just reconciled to. Stored in DataStore so we
+     * survive process restarts without re-applying the same state on the
+     * next heartbeat.
+     */
+    suspend fun setLastAppliedDesiredStateVersion(version: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.LAST_APPLIED_DESIRED_STATE_VERSION] = version
+        }
+    }
+
+    /**
+     * Reconcile local sticky-setting state against the server-supplied
+     * desired_state from the heartbeat envelope. Idempotent: re-applying
+     * the same desiredState is a no-op when the version matches.
+     *
+     * Today this handles `maintenanceMode` only — flips KIOSK_SUSPENDED
+     * to match. Add new keys here as the server's desired_state grows.
+     *
+     * Returns true when a reconcile actually ran (version advanced),
+     * false when the local cache was already up-to-date.
+     */
+    suspend fun reconcileDesiredState(
+        serverState: Map<String, Any?>,
+        serverVersion: Long,
+    ): Boolean {
+        val lastApplied = getLastAppliedDesiredStateVersion()
+        if (serverVersion <= lastApplied) {
+            return false
+        }
+
+        // maintenanceMode → KIOSK_SUSPENDED
+        // Boolean: true means "kiosk should be off". Anything other than
+        // a boolean (null/missing/wrong type) is treated as "not enforced"
+        // and we leave KIOSK_SUSPENDED alone — the synthetic-command
+        // bridge from the server will handle one-shot exit_kiosk requests.
+        val rawMaintenance = serverState["maintenanceMode"]
+        if (rawMaintenance is Boolean) {
+            val current = isKioskSuspended()
+            if (current != rawMaintenance) {
+                setKioskSuspended(rawMaintenance)
+                android.util.Log.i(
+                    "OpenMDM.Reconcile",
+                    "maintenanceMode reconciled: $current → $rawMaintenance " +
+                        "(server v$serverVersion, local was v$lastApplied)",
+                )
+            }
+        }
+
+        // Stamp version AFTER applying so a crash mid-reconcile re-runs
+        // on next heartbeat.
+        setLastAppliedDesiredStateVersion(serverVersion)
+        return true
     }
 
     /**

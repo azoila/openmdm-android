@@ -29,7 +29,7 @@ import retrofit2.Response
  * Integration tests for the complete MDM flow.
  *
  * Tests the full flow from enrollment through heartbeat to command execution,
- * particularly focused on the installApp command flow that installs the MidiaMob player.
+ * particularly focused on the installApp command flow that installs the kiosk app.
  *
  * Flow being tested:
  * 1. Device enrolls with pairing code
@@ -50,6 +50,7 @@ class MDMFlowIntegrationTest {
     private lateinit var mdmRepository: MDMRepository
     private lateinit var commandDao: CommandDao
     private lateinit var deviceInfoCollector: DeviceInfoCollector
+    private val localUnlockManager: com.openmdm.agent.unlock.LocalUnlockManager = io.mockk.mockk(relaxed = true)
     private lateinit var workManager: WorkManager
 
     private val testDeviceId = "device-123"
@@ -97,6 +98,10 @@ class MDMFlowIntegrationTest {
         unmockkAll()
     }
 
+    /** Wrap a [HeartbeatResponse] in a happy-path agent-protocol v2 envelope. */
+    private fun okEnvelope(body: HeartbeatResponse): AgentEnvelope<HeartbeatResponse> =
+        AgentEnvelope(ok = true, action = "none", data = body, message = null)
+
     // ============================================
     // Full Flow Tests
     // ============================================
@@ -117,11 +122,11 @@ class MDMFlowIntegrationTest {
 
         // Step 2: Setup heartbeat response with installApp command
         val installCommand = CommandResponse(
-            id = "cmd-install-player",
+            id = "cmd-install-kiosk-app",
             type = "installApp",
             payload = mapOf(
-                "url" to "https://example.com/midiamob-player.apk",
-                "packageName" to "com.midiamob.player",
+                "url" to "https://example.com/kiosk.apk",
+                "packageName" to "com.example.kiosk",
                 "version" to "2.0.0"
             ),
             status = "pending",
@@ -129,12 +134,13 @@ class MDMFlowIntegrationTest {
         )
 
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = listOf(installCommand),
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         // Step 3: Execute heartbeat worker
@@ -194,12 +200,13 @@ class MDMFlowIntegrationTest {
         )
 
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = commands,
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createHeartbeatWorker()
@@ -223,10 +230,10 @@ class MDMFlowIntegrationTest {
         )
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
 
-        // First heartbeat returns 401
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            401,
-            "Token expired".toResponseBody()
+        // Wire protocol v2: an expired token comes back as action=reauth in a
+        // 200 envelope, not as a bare HTTP 401.
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            AgentEnvelope<HeartbeatResponse>(ok = false, action = "reauth", data = null, message = "Token expired")
         )
 
         // Token refresh succeeds
@@ -249,7 +256,7 @@ class MDMFlowIntegrationTest {
     }
 
     @Test
-    fun `device unenrolls when refresh token is invalid`() = runTest {
+    fun `invalid refresh token keeps enrollment and retries`() = runTest {
         val enrolledState = EnrollmentState(
             isEnrolled = true,
             deviceId = testDeviceId,
@@ -258,10 +265,8 @@ class MDMFlowIntegrationTest {
         )
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
 
-        // Heartbeat returns 401
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            401,
-            "Token expired".toResponseBody()
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            AgentEnvelope<HeartbeatResponse>(ok = false, action = "reauth", data = null, message = "Token expired")
         )
 
         // Token refresh also fails (invalid refresh token)
@@ -273,9 +278,12 @@ class MDMFlowIntegrationTest {
         val worker = createHeartbeatWorker()
         val result = worker.doWork()
 
-        // Should fail and clear enrollment
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        coVerify { mdmRepository.clearEnrollment() }
+        // Protocol v2 invariant: the agent never wipes its own enrollment on a
+        // heartbeat signal. Only a server-signed unenroll command can.
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        coVerify { mdmRepository.incrementConsecutiveAuthErrors() }
+        coVerify(exactly = 0) { mdmRepository.updateToken(any(), any()) }
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     // ============================================
@@ -291,7 +299,7 @@ class MDMFlowIntegrationTest {
             refreshToken = testRefreshToken
         )
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
-        coEvery { mdmApi.acknowledgeCommand(any(), any()) } returns Response.success(Unit)
+        coEvery { mdmApi.acknowledgeCommand(any(), any()) } returns Response.success(com.openmdm.agent.data.AgentEnvelope<Any?>(ok = true, action = "none", data = null, message = null))
 
         val worker = createCommandWorker(
             commandId = "cmd-123",
@@ -341,12 +349,13 @@ class MDMFlowIntegrationTest {
         )
 
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = null,
                 policyUpdate = newPolicy,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createHeartbeatWorker()
@@ -448,8 +457,7 @@ class MDMFlowIntegrationTest {
 
         // Verify command was marked in progress
         coVerify { commandDao.markInProgress("cmd-persist-test", any()) }
-        // Verify command was marked completed on success
-        coVerify { commandDao.markCompleted("cmd-persist-test", any()) }
+        // CommandWorker delegates to service — completion is tracked by MDMService, not worker
     }
 
     // ============================================
@@ -470,8 +478,8 @@ class MDMFlowIntegrationTest {
         // - packageName: The package to install
         // - version: (optional) version info
         val payloadJson = """{
-            "url": "https://api.midiamob.com/downloads/player.apk",
-            "packageName": "com.midiamob.player",
+            "url": "https://mdm.example.com/downloads/kiosk.apk",
+            "packageName": "com.example.kiosk",
             "version": "2.0.0",
             "hash": "sha256:abc123",
             "runAfterInstall": true
@@ -498,7 +506,7 @@ class MDMFlowIntegrationTest {
 
         // Missing URL in payload - command should still be delegated to service
         // which will handle the validation
-        val payloadJson = """{"packageName": "com.midiamob.player"}"""
+        val payloadJson = """{"packageName": "com.example.kiosk"}"""
 
         val worker = createCommandWorker(
             commandId = "cmd-install-no-url",
@@ -510,6 +518,143 @@ class MDMFlowIntegrationTest {
         // Worker delegates to service, so it succeeds
         // Service will handle the missing URL error
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
+    }
+
+    // ============================================
+    // Install Reliability Tests (Bug Fixes)
+    // ============================================
+
+    @Test
+    fun `install command passes commandId to worker via input data`() = runTest {
+        val enrolledState = EnrollmentState(
+            isEnrolled = true,
+            deviceId = testDeviceId,
+            token = testToken,
+            refreshToken = testRefreshToken
+        )
+        coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
+
+        val installCommandId = "cmd-install-unique-123"
+        val payloadJson = """{
+            "url": "https://mdm.example.com/downloads/kiosk.apk",
+            "packageName": "com.example.kiosk",
+            "version": "3.0.0"
+        }"""
+
+        // Create command worker with the specific commandId
+        val worker = createCommandWorker(
+            commandId = installCommandId,
+            commandType = "installApp",
+            payloadJson = payloadJson
+        )
+        val result = worker.doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+
+        // Verify the commandId was used throughout the flow:
+        // 1. Command was acknowledged with the correct ID
+        coVerify { mdmApi.acknowledgeCommand("Bearer $testToken", installCommandId) }
+        // 2. Command was marked in progress with the correct ID
+        coVerify { commandDao.markInProgress(installCommandId, any()) }
+        // CommandWorker delegates to service — completion is tracked by MDMService, not worker
+    }
+
+    @Test
+    fun `install failure after max retries reports error to server`() = runTest {
+        val enrolledState = EnrollmentState(
+            isEnrolled = true,
+            deviceId = testDeviceId,
+            token = testToken,
+            refreshToken = testRefreshToken
+        )
+        // First call throws (during doWork), second call succeeds (during failure reporting)
+        coEvery { mdmRepository.getEnrollmentState() } throws
+            java.io.IOException("Download failed: HTTP 500") andThen enrolledState
+
+        val installCommandId = "cmd-install-retry-test"
+        val worker = createCommandWorkerWithAttempt(
+            commandId = installCommandId,
+            commandType = "installApp",
+            payloadJson = """{"url":"https://example.com/app.apk","packageName":"com.example.kiosk"}""",
+            runAttemptCount = CommandWorker.MAX_RETRIES
+        )
+
+        val result = worker.doWork()
+
+        // After max retries, should fail permanently
+        assertThat(result).isInstanceOf(ListenableWorker.Result.Failure::class.java)
+
+        // Verify the failure was reported to the server with the install commandId
+        coVerify {
+            mdmApi.failCommand(
+                "Bearer $testToken",
+                installCommandId,
+                match<CommandErrorRequest> { it.error.contains("Download failed") }
+            )
+        }
+
+        // Verify command was marked as failed in local DB
+        coVerify { commandDao.markFailed(installCommandId, "Download failed: HTTP 500", any()) }
+    }
+
+    // ============================================
+    // Unenrollment Flow Tests (Device FreeUp)
+    // ============================================
+
+    @Test
+    fun `heartbeat 404 is a transport error - retries and keeps enrollment`() = runTest {
+        val enrolledState = EnrollmentState(
+            isEnrolled = true,
+            deviceId = testDeviceId,
+            token = testToken,
+            refreshToken = testRefreshToken
+        )
+        coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
+
+        // Server returns 404 — MDM record was deleted (device freed up)
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
+            404,
+            "Not Found".toResponseBody()
+        )
+
+        val worker = createHeartbeatWorker()
+        val result = worker.doWork()
+
+        // A 404 can come from a misconfigured proxy as easily as from the API;
+        // transport errors are never a reason to wipe state.
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
+    }
+
+    @Test
+    fun `action unenroll on heartbeat retries without wiping state`() = runTest {
+        coEvery { mdmRepository.getEnrollmentState() } returns EnrollmentState(
+            isEnrolled = true,
+            deviceId = testDeviceId,
+            token = testToken,
+            refreshToken = testRefreshToken
+        )
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            AgentEnvelope<HeartbeatResponse>(ok = false, action = "unenroll", data = null, message = "Device freed up")
+        )
+
+        val result = createHeartbeatWorker().doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
+    }
+
+    @Test
+    fun `unenrolled device stops sending heartbeats`() = runTest {
+        // After unenrollment, enrollment state should be cleared
+        coEvery { mdmRepository.getEnrollmentState() } returns EnrollmentState(isEnrolled = false)
+
+        val worker = createHeartbeatWorker()
+        val result = worker.doWork()
+
+        // Should succeed without sending heartbeat
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        coVerify(exactly = 0) { mdmApi.heartbeat(any(), any()) }
     }
 
     // ============================================
@@ -529,7 +674,8 @@ class MDMFlowIntegrationTest {
                         workerParameters,
                         mdmApi,
                         mdmRepository,
-                        deviceInfoCollector
+                        deviceInfoCollector,
+                        localUnlockManager
                     )
                 }
             })

@@ -68,29 +68,37 @@ class PushTokenWorker @AssistedInject constructor(
             PushTokenRequest(provider = "fcm", token = fcmToken)
         )
 
-        return if (response.isSuccessful) {
-            Log.i(TAG, "Push token registered successfully")
-            // Save the token so we don't re-register unnecessarily
-            mdmRepository.savePushToken(fcmToken)
-            Result.success()
-        } else if (response.code() == 401) {
-            Log.w(TAG, "Token expired during push token registration")
-            // Token expired - retry after MDMService refreshes it
-            handleRetry()
-        } else if (response.code() in 500..599) {
-            Log.w(TAG, "Server error ${response.code()}, will retry")
-            handleRetry()
-        } else {
-            Log.e(TAG, "Push token registration failed with code ${response.code()}")
-            // Client error (4xx except 401) - likely a permanent issue
-            if (response.code() == 409) {
-                // Token already registered - treat as success
-                Log.i(TAG, "Push token already registered")
-                Result.success()
-            } else {
-                Result.failure()
+        if (!response.isSuccessful) {
+            return when {
+                response.code() == 401 -> {
+                    Log.w(TAG, "Token expired during push token registration")
+                    handleRetry()
+                }
+                response.code() in 500..599 -> {
+                    Log.w(TAG, "Server error ${response.code()}, will retry")
+                    handleRetry()
+                }
+                response.code() == 409 -> {
+                    Log.i(TAG, "Push token already registered")
+                    Result.success()
+                }
+                else -> {
+                    Log.e(TAG, "Push token registration failed with code ${response.code()}")
+                    Result.failure()
+                }
             }
         }
+
+        val envelope = response.body()
+        if (envelope == null || !envelope.ok) {
+            val action = envelope?.action ?: "unknown"
+            Log.w(TAG, "Push token registration rejected: action=$action, message=${envelope?.message}")
+            return if (action == "reauth") handleRetry() else Result.failure()
+        }
+
+        Log.i(TAG, "Push token registered successfully")
+        mdmRepository.savePushToken(fcmToken)
+        return Result.success()
     }
 
     private fun handleRetry(): Result {

@@ -11,14 +11,17 @@ import okhttp3.CertificatePinner
  * The pinning logic itself lives in `:library`, so an app that embeds the
  * library — rather than forking this agent — gets pinning too. Only the
  * *source* of the configuration is app-specific: this agent takes it from
- * gradle properties (`-PmdmServerHost`, `-PmdmServerPin`, `-PmdmServerPinBackup`),
+ * gradle properties (`-PmdmServerHost`, `-PmdmServerPins`),
  * and the release build refuses to assemble without them.
  */
 object AgentCertificatePinner {
 
-    fun fromBuildConfig(): CertificatePinner? = ServerCertificatePinner.create(
-        host = BuildConfig.MDM_SERVER_HOST,
-        primaryPin = BuildConfig.MDM_SERVER_PIN,
-        backupPin = BuildConfig.MDM_SERVER_PIN_BACKUP,
-    )
+    fun fromBuildConfig(): CertificatePinner? =
+        ServerCertificatePinner.create(host = BuildConfig.MDM_SERVER_HOST, pins = configuredPins())
+
+    /** `-PmdmServerPins`, then the legacy `-PmdmServerPin` / `-PmdmServerPinBackup`. */
+    fun configuredPins(): List<String> = (
+        ServerCertificatePinner.parsePins(BuildConfig.MDM_SERVER_PINS) +
+            listOf(BuildConfig.MDM_SERVER_PIN, BuildConfig.MDM_SERVER_PIN_BACKUP)
+        ).filter { it.isNotBlank() }.distinct()
 }

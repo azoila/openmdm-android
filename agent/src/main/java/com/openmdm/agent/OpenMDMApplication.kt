@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
+import com.openmdm.agent.telemetry.AgentTelemetryHolder
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
 
@@ -28,7 +29,13 @@ class OpenMDMApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        // Telemetry goes to logcat unless the app installs its own backend
+        // (Crashlytics, Sentry…) with AgentTelemetryHolder.install().
+        AgentTelemetryHolder.event("app_boot")
         createNotificationChannels()
+        // No DPM calls here — on API 24-27, DPM binder calls during early boot
+        // deadlock system_server. KioskBootOrchestrator handles stale state clearing
+        // safely after waitForSystemReady().
     }
 
     private fun createNotificationChannels() {

@@ -1,11 +1,16 @@
 package com.openmdm.agent.service
 
 import android.content.Intent
+import android.os.Build
+import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.openmdm.agent.data.MDMApi
 import com.openmdm.agent.data.MDMRepository
 import com.openmdm.agent.data.PushTokenRequest
+import com.openmdm.agent.network.PinningOverride
+import com.openmdm.agent.telemetry.AgentTelemetryHolder
+import com.openmdm.agent.worker.WorkScheduler
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,31 +24,31 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class MDMFirebaseMessagingService : FirebaseMessagingService() {
 
+    companion object {
+        private const val TAG = "OpenMDM.FCMService"
+    }
+
     @Inject
     lateinit var mdmApi: MDMApi
 
     @Inject
     lateinit var mdmRepository: MDMRepository
 
+    @Inject
+    lateinit var workScheduler: WorkScheduler
+
+    @Inject
+    lateinit var pinningOverride: PinningOverride
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
 
-        // Register new token with server
-        serviceScope.launch {
-            try {
-                val state = mdmRepository.getEnrollmentState()
-                if (state.isEnrolled && state.token != null) {
-                    mdmApi.registerPushToken(
-                        "Bearer ${state.token}",
-                        PushTokenRequest(provider = "fcm", token = token)
-                    )
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        Log.i(TAG, "New FCM token received, scheduling registration via WorkManager")
+
+        // Schedule push token registration with retry support via WorkManager
+        workScheduler.schedulePushTokenRegistration(token)
     }
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -66,13 +71,20 @@ class MDMFirebaseMessagingService : FirebaseMessagingService() {
                         startMDMService(MDMService.ACTION_PROCESS_COMMAND, it)
                     }
                 }
+                PinningOverride.PUSH_TYPE -> {
+                    // Signed order to relax/restore TLS pinning. Comes by FCM
+                    // because a pinning lockout cuts the server path.
+                    handlePinningOverride(data["order"], data["sig"])
+                }
                 "wipe" -> {
-                    // High-priority wipe command
-                    // Handle device wipe
+                    // Route through command processing (DeviceOwnerManager.wipeDevice is called there)
+                    startMDMService(MDMService.ACTION_PROCESS_COMMAND,
+                        """{"type":"wipe","payload":{}}""")
                 }
                 "lock" -> {
-                    // High-priority lock command
-                    // Lock device immediately
+                    // Route through command processing (DeviceOwnerManager.lockDevice is called there)
+                    startMDMService(MDMService.ACTION_PROCESS_COMMAND,
+                        """{"type":"lock","payload":{}}""")
                 }
                 else -> {
                     // Unknown message type - trigger sync to get commands
@@ -87,11 +99,36 @@ class MDMFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
+    private fun handlePinningOverride(order: String?, signature: String?) {
+        serviceScope.launch {
+            val deviceId = try {
+                mdmRepository.getEnrollmentState().deviceId
+            } catch (e: Exception) {
+                null
+            }
+            val outcome = pinningOverride.apply(order, signature, deviceId)
+            Log.w(TAG, "Pinning override: $outcome")
+            AgentTelemetryHolder.event(
+                "tls_pinning_override",
+                mapOf("outcome" to outcome.toString()),
+            )
+            if (outcome !is PinningOverride.Outcome.Rejected) {
+                // Reconnect now with the new trust mode: heartbeat delivers
+                // queued commands (e.g. the agent update that restores pins).
+                startMDMService(MDMService.ACTION_SYNC_NOW)
+            }
+        }
+    }
+
     private fun startMDMService(action: String, command: String? = null) {
         val intent = Intent(this, MDMService::class.java).apply {
             this.action = action
             command?.let { putExtra(MDMService.EXTRA_COMMAND, it) }
         }
-        startForegroundService(intent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
     }
 }

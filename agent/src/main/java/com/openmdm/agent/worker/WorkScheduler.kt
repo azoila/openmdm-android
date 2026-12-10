@@ -219,6 +219,47 @@ class WorkScheduler @Inject constructor(
     }
 
     /**
+     * Schedule a delayed install retry for a failed app installation.
+     *
+     * @param packageName Package name to retry installing
+     * @param payloadJson Original payload: keeps the retry verified, resumable and version-aware
+     * @param commandId Original command ID for tracking
+     * @param delayMinutes Delay before retry in minutes
+     */
+    fun scheduleInstallRetry(packageName: String, payloadJson: String, commandId: String, delayMinutes: Long = 5L) {
+        Log.d(TAG, "Scheduling install retry for $packageName in ${delayMinutes}m (command: $commandId)")
+
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val retryRequest = OneTimeWorkRequestBuilder<CommandWorker>()
+            .setInputData(
+                workDataOf(
+                    CommandWorker.KEY_COMMAND_ID to commandId,
+                    CommandWorker.KEY_COMMAND_TYPE to "installApp",
+                    CommandWorker.KEY_PAYLOAD_JSON to payloadJson
+                )
+            )
+            .setConstraints(constraints)
+            .setInitialDelay(delayMinutes, TimeUnit.MINUTES)
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                COMMAND_BACKOFF_SECONDS,
+                TimeUnit.SECONDS
+            )
+            .addTag("install_retry_$packageName")
+            .build()
+
+        // Use REPLACE to avoid duplicate retries for the same package
+        workManager.enqueueUniqueWork(
+            "install_retry_$packageName",
+            ExistingWorkPolicy.REPLACE,
+            retryRequest
+        )
+    }
+
+    /**
      * Sync and process any pending commands from the database.
      * Also cleans up old completed/failed commands.
      */

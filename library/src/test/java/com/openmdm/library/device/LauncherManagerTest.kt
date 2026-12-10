@@ -229,6 +229,110 @@ class LauncherManagerTest {
         assertThat(result.isFailure).isTrue()
     }
 
+    private val gms = "com.google.android.gms"
+    private val playStore = "com.android.vending"
+
+    private fun stubLaunchable(vararg packages: String) {
+        every { packageManager.queryIntentActivities(any<Intent>(), any<Int>()) } returns
+            packages.map { pkg ->
+                ResolveInfo().apply { activityInfo = ActivityInfo().apply { packageName = pkg } }
+            }
+    }
+
+    @Test
+    fun `protected infra set covers the Play and fused location stack`() {
+        assertThat(LauncherManager.PROTECTED_INFRA_PACKAGES).containsAtLeast(
+            "com.android.systemui",
+            "com.google.android.gms",
+            "com.google.android.gsf",
+            "com.google.android.gsf.login",
+            "com.android.vending",
+            "com.android.location.fused"
+        )
+    }
+
+    @Test
+    fun `packagesToHide skips allowed and always-allowed packages`() {
+        val result = LauncherManager.packagesToHide(
+            launchable = listOf(targetPackage, blockedPackage, gms, testPackageName),
+            allowed = listOf(targetPackage),
+            alwaysAllowed = LauncherManager.PROTECTED_INFRA_PACKAGES + testPackageName
+        )
+
+        assertThat(result).containsExactly(blockedPackage)
+    }
+
+    @Test
+    fun `allowlist never hides Play services or Play Store`() {
+        every { devicePolicyManager.isDeviceOwnerApp(testPackageName) } returns true
+        every { devicePolicyManager.setApplicationHidden(any(), any(), any()) } returns true
+        stubLaunchable(targetPackage, blockedPackage, gms, playStore)
+
+        val result = launcherManager.applyVisibilityPolicy(
+            allowedApps = listOf(targetPackage),
+            blockedApps = emptyList(),
+            mode = VisibilityMode.ALLOWLIST
+        )
+
+        assertThat(result.isSuccess).isTrue()
+        verify { devicePolicyManager.setApplicationHidden(adminComponent, blockedPackage, true) }
+        verify(exactly = 0) { devicePolicyManager.setApplicationHidden(adminComponent, gms, true) }
+        verify(exactly = 0) { devicePolicyManager.setApplicationHidden(adminComponent, playStore, true) }
+    }
+
+    @Test
+    fun `allowlist unhides infra packages hidden by an earlier policy`() {
+        every { devicePolicyManager.isDeviceOwnerApp(testPackageName) } returns true
+        every { devicePolicyManager.setApplicationHidden(any(), any(), any()) } returns true
+        every { devicePolicyManager.isApplicationHidden(adminComponent, gms) } returns true
+        stubLaunchable(targetPackage)
+
+        launcherManager.applyVisibilityPolicy(
+            allowedApps = listOf(targetPackage),
+            blockedApps = emptyList(),
+            mode = VisibilityMode.ALLOWLIST
+        )
+
+        verify { devicePolicyManager.setApplicationHidden(adminComponent, gms, false) }
+    }
+
+    @Test
+    fun `blocklist ignores entries for protected packages`() {
+        every { devicePolicyManager.isDeviceOwnerApp(testPackageName) } returns true
+        every { devicePolicyManager.setApplicationHidden(any(), any(), any()) } returns true
+        stubLaunchable(blockedPackage, playStore)
+
+        val result = launcherManager.applyVisibilityPolicy(
+            allowedApps = emptyList(),
+            blockedApps = listOf(blockedPackage, playStore),
+            mode = VisibilityMode.BLOCKLIST
+        )
+
+        assertThat(result.isSuccess).isTrue()
+        verify { devicePolicyManager.setApplicationHidden(adminComponent, blockedPackage, true) }
+        verify(exactly = 0) { devicePolicyManager.setApplicationHidden(adminComponent, playStore, true) }
+    }
+
+    @Test
+    fun `hideApp refuses protected infra packages`() {
+        every { devicePolicyManager.isDeviceOwnerApp(testPackageName) } returns true
+
+        val result = launcherManager.hideApp(gms)
+
+        assertThat(result.isFailure).isTrue()
+        verify(exactly = 0) { devicePolicyManager.setApplicationHidden(any(), gms, true) }
+    }
+
+    @Test
+    fun `suspendApps skips protected infra packages`() {
+        every { devicePolicyManager.isDeviceOwnerApp(testPackageName) } returns true
+        every { devicePolicyManager.setPackagesSuspended(any(), any(), true) } returns emptyArray()
+
+        launcherManager.suspendApps(listOf(targetPackage, gms))
+
+        verify { devicePolicyManager.setPackagesSuspended(adminComponent, arrayOf(targetPackage), true) }
+    }
+
     // ============================================
     // Default Launcher Tests
     // ============================================

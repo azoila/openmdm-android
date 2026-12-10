@@ -1,6 +1,8 @@
 package com.openmdm.agent.domain.usecase
 
 import android.content.Context
+import android.util.Log
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.gson.Gson
 import com.openmdm.agent.BuildConfig
 import com.openmdm.agent.data.EnrollmentRequest
@@ -14,6 +16,7 @@ import com.openmdm.library.security.DeviceIdentityException
 import com.openmdm.agent.telemetry.AgentTelemetryHolder
 import com.openmdm.agent.util.DeviceInfoCollector
 import com.openmdm.agent.util.SignatureGenerator
+import com.openmdm.agent.worker.WorkScheduler
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,6 +68,17 @@ import javax.inject.Inject
  * fall back to HMAC. A failure that is not one of the two cases
  * above indicates a real problem and should be surfaced to the
  * user, not silently downgraded to the weaker path.
+ *
+ * ## Post-enrollment steps
+ *
+ * On successful enrollment the use case also:
+ *  - Saves the pairing code as the enrollment ID (the kiosk app reads it
+ *    through MDMContentProvider to activate itself).
+ *  - Persists policy settings for the launcher filter and the push
+ *    delivery config for the foreground service.
+ *  - Re-registers the FCM push token via [WorkScheduler] (the old
+ *    token record was cascade-deleted with the previous MDM device
+ *    on re-enrollment).
  */
 class EnrollDeviceUseCase @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -73,6 +87,7 @@ class EnrollDeviceUseCase @Inject constructor(
     private val mdmRepository: MDMRepository,
     private val deviceInfoCollector: DeviceInfoCollector,
     private val signatureGenerator: SignatureGenerator,
+    private val workScheduler: WorkScheduler,
     private val deviceIdentity: DeviceIdentity,
     @ServerUrl private val serverUrl: String,
 ) {
@@ -100,6 +115,7 @@ class EnrollDeviceUseCase @Inject constructor(
         return try {
             val deviceInfo = deviceInfoCollector.collectDeviceInfo()
             val timestamp = generateTimestamp()
+            val method = wireMethod(method, deviceCode)
 
             // Attempt the pinned-key path first. Falls back to HMAC
             // on the specific failures documented in the class header,
@@ -112,39 +128,60 @@ class EnrollDeviceUseCase @Inject constructor(
             )
 
             val response = mdmApi.enroll(request)
-            if (response.isSuccessful) {
-                response.body()?.let { body ->
-                    enrollmentRepository.saveEnrollment(
-                        deviceId = body.deviceId,
-                        // Use the device code entered by user (pairing code) as enrollment ID
-                        // This is what MidiaMob Player needs for activation
-                        enrollmentId = deviceCode,
-                        token = body.token,
-                        refreshToken = body.refreshToken,
-                        serverUrl = serverUrl,
-                        policyVersion = body.policy?.version
-                    )
-
-                    // Save policy settings for launcher filtering
-                    body.policy?.settings?.let { settings ->
-                        val settingsJson = gson.toJson(settings)
-                        mdmRepository.savePolicySettings(settingsJson)
-                    }
-
-                    // Persist the push delivery config so the foreground
-                    // service knows whether to run an in-process poll loop
-                    // (polling provider) or rely on push (fcm/mqtt/websocket).
-                    mdmRepository.savePushConfig(
-                        provider = body.pushConfig.provider,
-                        pollingIntervalSeconds = body.pushConfig.pollingInterval,
-                    )
-
-                    Result.success(Unit)
-                } ?: Result.failure(EnrollmentException("Empty response from server"))
-            } else {
+            if (!response.isSuccessful) {
                 val errorBody = response.errorBody()?.string()
-                Result.failure(EnrollmentException("Enrollment failed: ${response.code()} - $errorBody"))
+                return Result.failure(EnrollmentException("Enrollment failed: ${response.code()} - $errorBody"))
             }
+
+            // Agent wire protocol v2: unwrap the AgentEnvelope. Success
+            // is `ok=true` + `action=none` + non-null `data`. Any other
+            // action (`reauth`/`retry`/`unenroll`) at enroll-time is a
+            // protocol error — the server should never ask a
+            // pre-enrollment client to reauth, and unenroll on a brand
+            // new enrollment would loop forever.
+            val envelope = response.body()
+                ?: return Result.failure(EnrollmentException("Empty response from server"))
+
+            if (!envelope.ok) {
+                return Result.failure(
+                    EnrollmentException("Enrollment rejected: ${envelope.action} - ${envelope.message ?: "no message"}")
+                )
+            }
+
+            val body = envelope.data
+                ?: return Result.failure(EnrollmentException("Enrollment envelope ok=true but data is null"))
+
+            enrollmentRepository.saveEnrollment(
+                deviceId = body.deviceId,
+                // Use the device code entered by user (pairing code) as enrollment ID
+                // The kiosk app reads it to activate itself
+                enrollmentId = deviceCode,
+                token = body.token,
+                refreshToken = body.refreshToken,
+                serverUrl = serverUrl,
+                policyVersion = body.policy?.version
+            )
+
+            // Save policy settings for launcher filtering
+            body.policy?.settings?.let { settings ->
+                val settingsJson = gson.toJson(settings)
+                mdmRepository.savePolicySettings(settingsJson)
+            }
+
+            // Persist the push delivery config so the foreground service
+            // knows whether to run an in-process poll loop (polling
+            // provider) or rely on push (fcm/mqtt/websocket).
+            mdmRepository.savePushConfig(
+                provider = body.pushConfig.provider,
+                pollingIntervalSeconds = body.pushConfig.pollingInterval,
+            )
+
+            // Re-register FCM push token with the new device ID.
+            // After re-enrollment the old push token record was cascade-deleted
+            // with the previous MDM device, so the server has no token for this device.
+            registerFcmToken()
+
+            Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -200,7 +237,7 @@ class EnrollDeviceUseCase @Inject constructor(
      * Attempt the pinned-key path. Returns a fully-signed
      * [EnrollmentRequest] on success, `null` on the two specific
      * recoverable failures (Keystore unavailable, server returns
-     * 503 on the challenge endpoint) that should fall back to
+     * non-2xx on the challenge endpoint) that should fall back to
      * HMAC. Any other exception propagates.
      */
     private suspend fun tryBuildPinnedKeyRequest(
@@ -221,12 +258,8 @@ class EnrollDeviceUseCase @Inject constructor(
             return null
         }
 
-        // Step 2: fetch a challenge. 503 means the server doesn't
-        // support the pinned-key path — fall back to HMAC. Any
-        // other non-2xx is a real failure and should NOT fall
-        // through silently; we return null and let the HMAC
-        // fallback run, but a telemetry event flags the unusual
-        // path.
+        // Step 2: fetch a challenge. Non-2xx means the server
+        // doesn't support the pinned-key path — fall back to HMAC.
         val challengeResponse = try {
             mdmApi.fetchEnrollmentChallenge()
         } catch (e: Exception) {
@@ -301,6 +334,21 @@ class EnrollDeviceUseCase @Inject constructor(
         )
     }
 
+    /**
+     * Get the current FCM token and schedule registration with the MDM server.
+     * Fire-and-forget — enrollment should not fail if token registration fails.
+     */
+    private fun registerFcmToken() {
+        FirebaseMessaging.getInstance().token
+            .addOnSuccessListener { token ->
+                Log.i(TAG, "FCM token obtained after enrollment, scheduling registration")
+                workScheduler.schedulePushTokenRegistration(token)
+            }
+            .addOnFailureListener { e ->
+                Log.w(TAG, "Failed to get FCM token after enrollment", e)
+            }
+    }
+
     private fun generateTimestamp(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         sdf.timeZone = TimeZone.getTimeZone("UTC")
@@ -308,6 +356,8 @@ class EnrollDeviceUseCase @Inject constructor(
     }
 
     companion object {
+        private const val TAG = "OpenMDM.EnrollDevice"
+
         /** Operator typed a code into the enrollment screen. */
         const val METHOD_MANUAL = "manual"
 
@@ -317,6 +367,25 @@ class EnrollDeviceUseCase @Inject constructor(
          * zero-touch), so we report the by-far most common one.
          */
         const val METHOD_PROVISIONED = "qr"
+
+        /**
+         * The method string sent to the server. Normally [method] itself.
+         * Builds with `-PmdmDeviceCodeInMethod=true` send a manual
+         * enrollment as `device_code:<code>` instead, for servers that
+         * identify the device by the operator's pairing code rather than
+         * its hardware identifiers. Such servers must not configure
+         * `enrollment.allowedMethods`, which rejects that form.
+         */
+        internal fun wireMethod(
+            method: String,
+            deviceCode: String,
+            deviceCodeInMethod: Boolean = BuildConfig.DEVICE_CODE_IN_METHOD,
+        ): String =
+            if (deviceCodeInMethod && method == METHOD_MANUAL && deviceCode.isNotBlank()) {
+                "device_code:$deviceCode"
+            } else {
+                method
+            }
     }
 }
 

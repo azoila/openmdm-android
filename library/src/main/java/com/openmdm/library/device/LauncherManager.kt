@@ -9,6 +9,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.util.Log
 
 /**
  * Launcher Manager
@@ -57,7 +58,39 @@ class LauncherManager private constructor(
         fun create(context: Context, adminComponent: ComponentName): LauncherManager {
             return LauncherManager(context, adminComponent)
         }
+
+        private const val TAG = "LauncherManager"
+
+        /**
+         * Infrastructure packages that visibility policy must never hide or suspend.
+         *
+         * Hiding Google Play services kills Fused Location (which kiosk apps depend
+         * on) and stops GMS/Play Store from ever self-updating. These are exempt
+         * from hiding only — they are NOT "allowed apps" and are never shown as
+         * launcher tiles unless the policy lists them explicitly.
+         */
+        val PROTECTED_INFRA_PACKAGES: Set<String> = setOf(
+            "com.android.systemui",           // Required for system UI
+            "com.google.android.gms",         // Play services (Fused Location, SafetyNet)
+            "com.google.android.gsf",         // Google Services Framework
+            "com.google.android.gsf.login",   // GSF account login (older releases)
+            "com.android.vending",            // Play Store (updates GMS itself)
+            "com.android.location.fused"      // AOSP fused location provider
+        )
+
+        /**
+         * Packages ALLOWLIST mode should hide: every launchable package that is
+         * neither allowed nor always-allowed. Pure so it can be unit tested.
+         */
+        fun packagesToHide(
+            launchable: Collection<String>,
+            allowed: Collection<String>,
+            alwaysAllowed: Set<String>
+        ): List<String> = launchable.filter { it !in allowed && it !in alwaysAllowed }
     }
+
+    /** The agent itself plus [PROTECTED_INFRA_PACKAGES]. */
+    private fun neverHidden(): Set<String> = PROTECTED_INFRA_PACKAGES + context.packageName
 
     // ============================================
     // Status Checks
@@ -81,6 +114,9 @@ class LauncherManager private constructor(
     fun hideApp(packageName: String): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Hiding apps requires Device Owner" }
         require(packageName != context.packageName) { "Cannot hide the MDM app" }
+        require(packageName !in PROTECTED_INFRA_PACKAGES) {
+            "Cannot hide infrastructure package: $packageName"
+        }
 
         val success = devicePolicyManager.setApplicationHidden(
             adminComponent,
@@ -150,7 +186,11 @@ class LauncherManager private constructor(
         require(isDeviceOwner()) { "Suspending apps requires Device Owner" }
         require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) { "Suspend requires Android N+" }
 
-        val filtered = packageNames.filter { it != context.packageName }
+        val protectedPackages = neverHidden()
+        val filtered = packageNames.filter { it !in protectedPackages }
+        (packageNames - filtered.toSet()).forEach {
+            Log.w(TAG, "Refusing to suspend protected package: $it")
+        }
         val failed = devicePolicyManager.setPackagesSuspended(
             adminComponent,
             filtered.toTypedArray(),
@@ -213,6 +253,15 @@ class LauncherManager private constructor(
     ): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "Visibility policy requires Device Owner" }
 
+        // Self-heal: unhide any infra package a previous policy hid. Checked by
+        // name because hidden packages drop out of getInstalledApplications(0).
+        PROTECTED_INFRA_PACKAGES.forEach { packageName ->
+            if (isAppHidden(packageName)) {
+                Log.w(TAG, "Unhiding protected package hidden by an earlier policy: $packageName")
+                showApp(packageName)
+            }
+        }
+
         when (mode) {
             VisibilityMode.DEFAULT -> {
                 // Show all apps - unhide everything
@@ -221,12 +270,10 @@ class LauncherManager private constructor(
 
             VisibilityMode.ALLOWLIST -> {
                 // Hide all apps except those in allowedApps
-                // NOTE: Do NOT exempt all system packages - only critical system UI
+                // NOTE: Do NOT exempt all system packages - only the agent itself and
+                // the infra stack (system UI, Play services, fused location)
                 // This is a kiosk mode, so we want strict control over visible apps
-                val alwaysAllowed = setOf(
-                    context.packageName,  // MDM app must always be visible
-                    "com.android.systemui"  // Required for system UI
-                )
+                val alwaysAllowed = neverHidden()
 
                 // First, unhide any allowed apps that are currently hidden
                 // This is important because hidden apps don't show up in getAllLaunchablePackages()
@@ -246,20 +293,18 @@ class LauncherManager private constructor(
                 }
 
                 // Now hide all non-allowed launchable apps
-                getAllLaunchablePackages().forEach { packageName ->
-                    val shouldBeVisible = packageName in allowedApps ||
-                            packageName in alwaysAllowed
-
-                    if (!shouldBeVisible) {
-                        hideApp(packageName)
-                    }
-                }
+                packagesToHide(getAllLaunchablePackages(), allowedApps, alwaysAllowed)
+                    .forEach { hideApp(it) }
             }
 
             VisibilityMode.BLOCKLIST -> {
                 // Hide only the apps in blockedApps, show everything else
+                val protectedPackages = neverHidden()
+                blockedApps.filter { it in protectedPackages }.forEach {
+                    Log.w(TAG, "Ignoring blocklist entry for protected package: $it")
+                }
                 getAllLaunchablePackages().forEach { packageName ->
-                    if (packageName in blockedApps && packageName != context.packageName) {
+                    if (packageName in blockedApps && packageName !in protectedPackages) {
                         hideApp(packageName)
                     } else {
                         showApp(packageName)

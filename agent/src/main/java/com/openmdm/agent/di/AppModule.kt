@@ -13,7 +13,9 @@ import com.openmdm.agent.data.local.dao.CommandDao
 import com.openmdm.agent.data.repository.AppRepositoryImpl
 import com.openmdm.agent.domain.repository.IAppRepository
 import com.openmdm.agent.domain.repository.IEnrollmentRepository
-import com.openmdm.library.network.AgentEnvelopeInterceptor
+import com.openmdm.agent.network.LocalUnlockHeaderInterceptor
+import com.openmdm.agent.network.PinningAwareCallFactory
+import com.openmdm.agent.network.PinningOverride
 import com.openmdm.library.network.ProtocolHeaderInterceptor
 import com.openmdm.agent.network.RetryInterceptor
 import com.openmdm.agent.network.AgentCertificatePinner
@@ -48,39 +50,26 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideAgentEnvelopeInterceptor(): AgentEnvelopeInterceptor =
-        AgentEnvelopeInterceptor()
-
-    @Provides
-    @Singleton
     fun provideOkHttpClient(
         protocolHeaderInterceptor: ProtocolHeaderInterceptor,
         retryInterceptor: RetryInterceptor,
-        agentEnvelopeInterceptor: AgentEnvelopeInterceptor,
+        localUnlockHeaderInterceptor: LocalUnlockHeaderInterceptor,
     ): OkHttpClient {
         return OkHttpClient.Builder()
             // Protocol header must be stamped FIRST so the retry
-            // interceptor's synthetic requests carry it too.
+            // interceptor's synthetic requests carry it too. The agent
+            // reads the v2 AgentEnvelope bodies through typed Retrofit
+            // models (MDMApi), so AgentEnvelopeInterceptor is NOT installed.
             .addInterceptor(protocolHeaderInterceptor)
+            // Heartbeats carry the on-site unlock key id.
+            .addInterceptor(localUnlockHeaderInterceptor)
             .addInterceptor(retryInterceptor)
-            // Envelope decoding sits INSIDE the retry interceptor so a
-            // decoded `retry` action surfaces to it as a retryable 503.
-            .addInterceptor(agentEnvelopeInterceptor)
             .apply {
-                // TLS certificate pinning is opt-in via BuildConfig.
-                // When a valid pin is configured at build time, we
-                // install a CertificatePinner that rejects any
-                // server TLS cert not matching the expected SPKI
-                // hash. Without this, a MITM on the first-enroll
-                // network can substitute their own cert and receive
-                // the device's public key for pinning against their
-                // own server — which is the exact regression the
-                // Phase 2b rollout doc calls out.
-                //
-                // Pins are extracted from BuildConfig so APK release
-                // and pin rotation use the same cadence. See
-                // ServerCertificatePinner for the gradle property
-                // wiring and the README for how to obtain the pin.
+                // TLS certificate pinning, configured at build time (see
+                // AgentCertificatePinner and the release guard in
+                // agent/build.gradle.kts). Without it, pinned-key enrollment
+                // is a net regression: a MITM on first-enroll can capture
+                // the device's public key.
                 AgentCertificatePinner.fromBuildConfig()?.let { pinner ->
                     certificatePinner(pinner)
                 }
@@ -90,8 +79,11 @@ object AppModule {
             .writeTimeout(30, TimeUnit.SECONDS)
             .apply {
                 if (BuildConfig.DEBUG) {
+                    // The fleet runs the debug-signed build and collect_agent_logs
+                    // uploads logcat, so never log headers or bodies here: they
+                    // carry the device's bearer token.
                     addInterceptor(HttpLoggingInterceptor().apply {
-                        level = HttpLoggingInterceptor.Level.BODY
+                        level = HttpLoggingInterceptor.Level.BASIC
                     })
                 }
             }
@@ -103,6 +95,14 @@ object AppModule {
     fun provideDeviceIdentity(
         @ApplicationContext context: Context,
     ): DeviceIdentity = AndroidKeystoreDeviceIdentity(context)
+
+    @Provides
+    @Singleton
+    fun providePinningOverride(@ApplicationContext context: Context): PinningOverride =
+        PinningOverride(
+            context.getSharedPreferences("pinning_override", Context.MODE_PRIVATE),
+            BuildConfig.PIN_OVERRIDE_PUBLIC_KEY,
+        )
 
     @Provides
     @Singleton
@@ -137,10 +137,13 @@ object AppModule {
     fun provideRetrofit(
         okHttpClient: OkHttpClient,
         @ServerUrl serverUrl: String,
+        pinningOverride: PinningOverride,
     ): Retrofit {
         return Retrofit.Builder()
             .baseUrl(serverUrl)
-            .client(okHttpClient)
+            // Pinned client normally; same client without pins while a
+            // signed FCM override is active (see PinningOverride).
+            .callFactory(PinningAwareCallFactory(okHttpClient, pinningOverride))
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }

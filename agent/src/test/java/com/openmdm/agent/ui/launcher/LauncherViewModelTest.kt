@@ -3,6 +3,7 @@ package com.openmdm.agent.ui.launcher
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import androidx.lifecycle.viewModelScope
 import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import com.openmdm.agent.data.EnrollmentState
@@ -21,11 +22,13 @@ import com.openmdm.agent.ui.launcher.model.LauncherScreenState
 import com.openmdm.agent.ui.launcher.model.LauncherUiState
 import com.openmdm.agent.util.DeviceInfoCollector
 import com.openmdm.agent.worker.WorkScheduler
+import com.openmdm.agent.util.DeviceOwnerManager
 import com.openmdm.library.policy.LauncherConfig
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -60,6 +63,7 @@ class LauncherViewModelTest {
     private lateinit var launchAppUseCase: LaunchAppUseCase
     private lateinit var deviceInfoCollector: DeviceInfoCollector
     private lateinit var workScheduler: WorkScheduler
+    private lateinit var deviceOwnerManager: DeviceOwnerManager
     private lateinit var viewModel: LauncherViewModel
 
     // One scheduler for the whole test. Every test uses runTest(testDispatcher)
@@ -97,6 +101,11 @@ class LauncherViewModelTest {
         deviceInfoCollector = mockk(relaxed = true)
         workScheduler = mockk(relaxed = true)
         every { workScheduler.isProvisioningEnrollmentPending() } returns false
+        deviceOwnerManager = mockk(relaxed = true)
+        // A relaxed mock would say "not Device Owner", which starts an endless
+        // poll that advanceUntilIdle() can never drain. Tests about the
+        // non-owner path opt in explicitly.
+        every { deviceOwnerManager.isDeviceOwner() } returns true
 
         every { context.packageName } returns testPackageName
         every { context.packageManager } returns packageManager
@@ -127,6 +136,7 @@ class LauncherViewModelTest {
             loadLauncherAppsUseCase = loadLauncherAppsUseCase,
             launchAppUseCase = launchAppUseCase,
             deviceInfoCollector = deviceInfoCollector,
+            deviceOwnerManager = deviceOwnerManager,
             workScheduler = workScheduler,
             // The IO dispatcher shares the test scheduler, so loadApps' background
             // work runs under advanceUntilIdle()'s control instead of escaping to
@@ -248,7 +258,8 @@ class LauncherViewModelTest {
     @Test
     fun `isAppAllowed returns true in default mode`() = runTest(testDispatcher) {
         // In default mode (no config), all apps are allowed
-        every { launchAppUseCase.isAppAllowed(any(), null) } returns true
+        io.mockk.clearMocks(launchAppUseCase, answers = true)
+        every { launchAppUseCase.isAppAllowed(any(), any()) } returns true
 
         viewModel = createViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
@@ -271,7 +282,8 @@ class LauncherViewModelTest {
             showBottomBar = true
         )
 
-        // Setup mock for allowlist mode - use any() for config to avoid reference matching issues
+        // Setup mock for allowlist mode - use any() for config since we're testing ViewModel behavior
+        io.mockk.clearMocks(launchAppUseCase, answers = true)
         every { launchAppUseCase.isAppAllowed("com.allowed", any()) } returns true
         every { launchAppUseCase.isAppAllowed("com.not.allowed", any()) } returns false
         every { launchAppUseCase.isAppAllowed(testPackageName, any()) } returns true
@@ -303,7 +315,9 @@ class LauncherViewModelTest {
             showBottomBar = true
         )
 
-        // Setup mock for blocklist mode - use any() for config to avoid reference matching issues
+        // Setup mock for blocklist mode - use any() for config since we're testing ViewModel behavior
+        // The specific mocks must be defined AFTER clearing previous stubbing
+        io.mockk.clearMocks(launchAppUseCase, answers = true)
         every { launchAppUseCase.isAppAllowed("com.blocked", any()) } returns false
         every { launchAppUseCase.isAppAllowed("com.not.blocked", any()) } returns true
 
@@ -443,10 +457,44 @@ class LauncherViewModelTest {
         )
 
         viewModel = createViewModel()
-        testDispatcher.scheduler.advanceUntilIdle()
+        // Not enrolled and not Device Owner starts the Device Owner poll
+        // (`while (true) { delay(3s) }`), so the scheduler is never idle:
+        // advanceUntilIdle — and runTest itself, which drives the same
+        // scheduler as Dispatchers.Main once the body ends — spun on it
+        // forever. MockK recorded every isDeviceOwner() call until the test JVM
+        // ran out of heap, taking the rest of the class (openAdminPanel…) down.
+        testDispatcher.scheduler.runCurrent()
 
         val screenState = viewModel.screenState.value
         assertThat(screenState).isInstanceOf(LauncherScreenState.Enrollment::class.java)
+        stopPolling()
+    }
+
+    @Test
+    fun `not enrolled and not Device Owner keeps polling until Device Owner appears`() = runTest(testDispatcher) {
+        enrollmentStateFlow.value = EnrollmentState(isEnrolled = false)
+        every { deviceOwnerManager.isDeviceOwner() } returns false
+
+        viewModel = createViewModel()
+        testDispatcher.scheduler.runCurrent()
+        assertThat((viewModel.screenState.value as LauncherScreenState.Enrollment).isDeviceOwner).isFalse()
+
+        // Bounded advance: the poll never goes idle on its own.
+        every { deviceOwnerManager.isDeviceOwner() } returns true
+        every { deviceOwnerManager.getLauncherManager().setAsDefaultLauncher(any()) } returns Result.success(Unit)
+        testDispatcher.scheduler.advanceTimeBy(3_001)
+        testDispatcher.scheduler.runCurrent()
+
+        assertThat((viewModel.screenState.value as LauncherScreenState.Enrollment).isDeviceOwner).isTrue()
+        stopPolling()
+    }
+
+    /**
+     * End the view model's endless coroutines (enrollment observer, polls)
+     * before runTest drains the scheduler; otherwise it never goes idle.
+     */
+    private fun stopPolling() {
+        viewModel.viewModelScope.cancel()
     }
 
     @Test

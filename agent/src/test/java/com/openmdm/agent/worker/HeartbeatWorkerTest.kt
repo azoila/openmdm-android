@@ -34,6 +34,7 @@ class HeartbeatWorkerTest {
     private lateinit var mdmApi: MDMApi
     private lateinit var mdmRepository: MDMRepository
     private lateinit var deviceInfoCollector: DeviceInfoCollector
+    private val localUnlockManager: com.openmdm.agent.unlock.LocalUnlockManager = io.mockk.mockk(relaxed = true)
 
     private val testDeviceId = "test-device-123"
     private val testToken = "test-jwt-token"
@@ -88,6 +89,14 @@ class HeartbeatWorkerTest {
         coEvery { deviceInfoCollector.collectHeartbeatData() } returns testHeartbeatData
     }
 
+    /** Wrap a [HeartbeatResponse] in a happy-path agent-protocol v2 envelope. */
+    private fun okEnvelope(body: HeartbeatResponse): AgentEnvelope<HeartbeatResponse> =
+        AgentEnvelope(ok = true, action = "none", data = body, message = null)
+
+    /** Build a failure envelope carrying one of the non-`none` actions. */
+    private fun failEnvelope(action: String, message: String? = null): AgentEnvelope<HeartbeatResponse> =
+        AgentEnvelope(ok = false, action = action, data = null, message = message)
+
     @After
     fun tearDown() {
         unmockkAll()
@@ -102,12 +111,13 @@ class HeartbeatWorkerTest {
         // Setup
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = null,
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         // Execute
@@ -131,12 +141,13 @@ class HeartbeatWorkerTest {
 
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = listOf(pendingCommand),
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createWorker()
@@ -157,12 +168,13 @@ class HeartbeatWorkerTest {
 
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = null,
                 policyUpdate = policyUpdate,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createWorker()
@@ -204,12 +216,19 @@ class HeartbeatWorkerTest {
     // Token Expiration and Refresh Tests
     // ============================================
 
+    // ============================================
+    // Phase 1 + 2a invariant tests:
+    //   The agent NEVER calls `clearEnrollment` in response to transport
+    //   errors or wire-protocol failure envelopes. Local state is only
+    //   destructible via the authorized server-command path. Everything
+    //   the heartbeat worker sees is at most a retry.
+    // ============================================
+
     @Test
-    fun `heartbeat attempts token refresh on 401 response`() = runTest {
+    fun `reauth envelope attempts token refresh and retries`() = runTest {
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            401,
-            "Unauthorized".toResponseBody()
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            failEnvelope("reauth", "Invalid or expired token")
         )
         coEvery { mdmApi.refreshToken(any()) } returns Response.success(
             TokenResponse(
@@ -222,18 +241,18 @@ class HeartbeatWorkerTest {
         val worker = createWorker()
         val result = worker.doWork()
 
-        // Should retry after successful token refresh
         assertThat(result).isEqualTo(ListenableWorker.Result.retry())
         coVerify { mdmApi.refreshToken(RefreshTokenRequest(testRefreshToken)) }
         coVerify { mdmRepository.updateToken("new-token", "new-refresh") }
+        // Critical: local state MUST NOT be touched.
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     @Test
-    fun `heartbeat clears enrollment when token refresh fails`() = runTest {
+    fun `reauth envelope with failed refresh still retries and preserves state`() = runTest {
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            401,
-            "Unauthorized".toResponseBody()
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            failEnvelope("reauth", "Token expired")
         )
         coEvery { mdmApi.refreshToken(any()) } returns Response.error(
             401,
@@ -243,24 +262,25 @@ class HeartbeatWorkerTest {
         val worker = createWorker()
         val result = worker.doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        coVerify { mdmRepository.clearEnrollment() }
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        // Critical: refresh failure MUST NOT clear enrollment.
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     @Test
-    fun `heartbeat fails when no refresh token available for 401`() = runTest {
+    fun `reauth envelope without refresh token still retries and preserves state`() = runTest {
         val stateWithoutRefreshToken = enrolledState.copy(refreshToken = null)
         coEvery { mdmRepository.getEnrollmentState() } returns stateWithoutRefreshToken
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            401,
-            "Unauthorized".toResponseBody()
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            failEnvelope("reauth")
         )
 
         val worker = createWorker()
         val result = worker.doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        coVerify(exactly = 0) { mdmApi.refreshToken(any()) }
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        // Critical: missing refresh token MUST NOT clear enrollment.
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     // ============================================
@@ -293,7 +313,10 @@ class HeartbeatWorkerTest {
     }
 
     @Test
-    fun `heartbeat fails on 4xx client error (except 401)`() = runTest {
+    fun `heartbeat retries on transport-level 4xx instead of failing`() = runTest {
+        // Phase 1 + 2a: a raw transport 4xx can only come from a broken
+        // LB / misconfigured gateway, not from the wire protocol itself.
+        // Treat it as a transient failure and retry; NEVER wipe state.
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
             400,
@@ -303,21 +326,40 @@ class HeartbeatWorkerTest {
         val worker = createWorker()
         val result = worker.doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     @Test
-    fun `heartbeat fails on 404 not found`() = runTest {
+    fun `unenroll envelope retries and preserves local state`() = runTest {
+        // Phase 1 invariant: action=unenroll from the server is a HINT,
+        // not a command. The only path that can destroy local state is
+        // the authorized custom-command path through DeviceCleanupHelper.
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
-        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.error(
-            404,
-            "Not Found".toResponseBody()
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            failEnvelope("unenroll", "Device is unenrolled")
         )
 
         val worker = createWorker()
         val result = worker.doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        // Critical: unenroll envelope MUST NOT clear local state.
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
+    }
+
+    @Test
+    fun `retry envelope retries and preserves state`() = runTest {
+        coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            failEnvelope("retry", "Temporarily unavailable")
+        )
+
+        val worker = createWorker()
+        val result = worker.doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        coVerify(exactly = 0) { mdmRepository.clearEnrollment() }
     }
 
     // ============================================
@@ -328,7 +370,7 @@ class HeartbeatWorkerTest {
     fun `heartbeat sends correct request data`() = runTest {
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(success = true, pendingCommands = null, policyUpdate = null, message = null)
+            okEnvelope(HeartbeatResponse(success = true, pendingCommands = null, policyUpdate = null, message = null, tokenRenewal = null))
         )
 
         val worker = createWorker()
@@ -381,12 +423,13 @@ class HeartbeatWorkerTest {
 
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = commands,
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createWorker()
@@ -404,12 +447,13 @@ class HeartbeatWorkerTest {
     fun `heartbeat handles empty pending commands list`() = runTest {
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = emptyList(),
                 policyUpdate = null,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createWorker()
@@ -429,12 +473,13 @@ class HeartbeatWorkerTest {
 
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
-            HeartbeatResponse(
+            okEnvelope(HeartbeatResponse(
                 success = true,
                 pendingCommands = null,
                 policyUpdate = policyUpdate,
-                message = null
-            )
+                message = null,
+                tokenRenewal = null
+            ))
         )
 
         val worker = createWorker()
@@ -474,7 +519,8 @@ class HeartbeatWorkerTest {
                         workerParameters,
                         mdmApi,
                         mdmRepository,
-                        deviceInfoCollector
+                        deviceInfoCollector,
+                        localUnlockManager
                     )
                 }
             })
