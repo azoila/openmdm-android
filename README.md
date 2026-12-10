@@ -100,6 +100,7 @@ subscribe-only MQTT-over-WebSocket connection to its own topic
 
 - **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password, and an AWS IoT authorizer name in the URL is also sent as a header.
 - **Reconnecting:** when the connection drops, the agent backs off from 5 to 60 seconds with jitter. It syncs once on every new subscription, to catch anything signalled while it was away.
+- **Network changes:** when the default network changes (Wi-Fi to cellular, a new cellular attach, new addresses), the agent reconnects after about a second, at most once every 10 seconds. It doesn't wait for the keepalive to notice the dead socket.
 - **Turning off:** a `null` ticket, or a server without the route, stops the channel until the agent restarts or the device re-enrolls.
 - **What it doesn't replace:** FCM, the heartbeat and polling are unchanged. A signal only makes a sync happen sooner, and the pinning-override order still arrives by FCM.
 

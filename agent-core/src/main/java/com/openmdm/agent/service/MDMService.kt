@@ -120,8 +120,20 @@ class MDMService : LifecycleService() {
         )
     }
 
+    /** A new default network: the open signal socket may be dead, so reconnect now. */
+    private val networkWatcher by lazy {
+        com.openmdm.agent.signals.NetworkChangeWatcher(this) { signalChannel.networkChanged() }
+    }
+
     private fun startSignals() {
-        if (OpenMdmAgent.config.signals) signalChannel.start(lifecycleScope)
+        if (!OpenMdmAgent.config.signals) return
+        signalChannel.start(lifecycleScope)
+        networkWatcher.start()
+    }
+
+    private fun stopSignals() {
+        networkWatcher.stop()
+        signalChannel.stop()
     }
 
     private val cleanupHelper by lazy {
@@ -161,7 +173,7 @@ class MDMService : LifecycleService() {
             }
             ACTION_STOP -> {
                 stopHeartbeat()
-                signalChannel.stop()
+                stopSignals()
             }
             ACTION_SYNC_NOW -> syncNow()
             ACTION_SYNC_AFTER_ENROLLMENT -> {
@@ -1858,7 +1870,7 @@ class MDMService : LifecycleService() {
 
     override fun onDestroy() {
         stopHeartbeat()
-        signalChannel.stop()
+        stopSignals()
         super.onDestroy()
     }
 

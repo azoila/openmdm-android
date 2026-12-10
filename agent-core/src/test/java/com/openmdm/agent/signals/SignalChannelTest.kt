@@ -156,6 +156,99 @@ class SignalChannelTest {
 
         assertThat(tickets).isEqualTo(1)
     }
+
+    /** A session that stays up until cancelled; records when each began. */
+    private fun liveForever(attemptsAt: MutableList<Long>, now: () -> Long, cancelled: MutableList<Long>? = null):
+        suspend (SignalTicket, () -> Unit, () -> Unit) -> SignalConnection.End = { _, onSubscribed, _ ->
+        attemptsAt += now()
+        onSubscribed()
+        try {
+            delay(Long.MAX_VALUE)
+        } finally {
+            cancelled?.add(now())
+        }
+        SignalConnection.End.Dropped("unreachable")
+    }
+
+    @Test
+    fun `a network change ends the live session and reconnects after a short settle`() = runTest {
+        val attemptsAt = mutableListOf<Long>()
+        val cancelledAt = mutableListOf<Long>()
+        val channel = channel(
+            tickets = { SignalChannel.TicketResult.Granted(ticket) },
+            connect = liveForever(attemptsAt, { currentTime }, cancelledAt),
+        )
+
+        channel.start(backgroundScope)
+        advanceTimeBy(30_000)
+        channel.networkChanged()
+        runCurrent()
+        assertThat(cancelledAt).containsExactly(30_000L)
+        assertThat(channel.state.value).isEqualTo(SignalChannel.State.Waiting)
+        advanceTimeBy(1_001) // low jitter: half of 2 x settle
+        channel.stop()
+
+        assertThat(attemptsAt).containsExactly(0L, 31_000L).inOrder()
+    }
+
+    @Test
+    fun `a network change cuts a backoff wait short`() = runTest {
+        val askedAt = mutableListOf<Long>()
+        val channel = channel(tickets = {
+            askedAt += currentTime
+            SignalChannel.TicketResult.Unavailable("offline")
+        })
+
+        channel.start(backgroundScope)
+        advanceTimeBy(8_500) // 1 s into the third wait, which would end at 17.5 s
+        channel.networkChanged()
+        advanceTimeBy(1_001)
+        channel.stop()
+
+        // Low jitter waits 2.5 s, 5 s, 10 s; the change at 8.5 s retries at 9.5 s, not 17.5 s.
+        assertThat(askedAt).containsExactly(0L, 2_500L, 7_500L, 9_500L).inOrder()
+    }
+
+    @Test
+    fun `network changes in quick succession reconnect at most every 10 s`() = runTest {
+        val attemptsAt = mutableListOf<Long>()
+        val channel = channel(
+            tickets = { SignalChannel.TicketResult.Granted(ticket) },
+            connect = liveForever(attemptsAt, { currentTime }),
+        )
+
+        channel.start(backgroundScope)
+        runCurrent()
+        repeat(4) {
+            channel.networkChanged()
+            advanceTimeBy(1_500)
+        }
+        advanceTimeBy(20_000)
+        channel.stop()
+
+        // Kick at 0 s: reconnect after the 1 s settle. Kick at 1.5 s: not before
+        // 10 s after the first. Kicks at 3 s and 4.5 s fall in that wait and fold
+        // into the attempt at 10 s.
+        assertThat(attemptsAt).containsExactly(0L, 1_000L, 10_000L).inOrder()
+    }
+
+    @Test
+    fun `a network change before start, or after stop, does nothing`() = runTest {
+        val attemptsAt = mutableListOf<Long>()
+        val channel = channel(
+            tickets = { SignalChannel.TicketResult.Granted(ticket) },
+            connect = liveForever(attemptsAt, { currentTime }),
+        )
+
+        channel.networkChanged()
+        channel.start(backgroundScope)
+        advanceTimeBy(5_000)
+        channel.stop()
+        channel.networkChanged()
+        advanceTimeBy(5_000)
+
+        assertThat(attemptsAt).containsExactly(0L)
+    }
 }
 
 class SignalTicketSourceTest {
@@ -246,5 +339,49 @@ class SyncCoalescerTest {
         advanceTimeBy(5_000)
         coalescer.request()
         assertThat(runs).isEqualTo(3)
+    }
+}
+
+class DefaultNetworkTrackerTest {
+
+    @Test
+    fun `the first network is the starting point, a different one is a change`() {
+        var changes = 0
+        val tracker = DefaultNetworkTracker { changes++ }
+
+        tracker.available("100")
+        tracker.addresses("100", setOf("10.0.0.5/24"))
+        tracker.available("100")
+        assertThat(changes).isEqualTo(0)
+
+        tracker.available("101")
+        assertThat(changes).isEqualTo(1)
+    }
+
+    @Test
+    fun `new addresses on the same network are a change, the first report is not`() {
+        var changes = 0
+        val tracker = DefaultNetworkTracker { changes++ }
+
+        tracker.available("100")
+        tracker.addresses("100", setOf("10.0.0.5/24"))
+        tracker.addresses("100", setOf("10.0.0.5/24"))
+        tracker.addresses("99", setOf("192.168.1.2/24")) // not the default network
+        assertThat(changes).isEqualTo(0)
+
+        tracker.addresses("100", setOf("10.0.0.9/24"))
+        assertThat(changes).isEqualTo(1)
+    }
+
+    @Test
+    fun `after a reset the next network is a starting point again`() {
+        var changes = 0
+        val tracker = DefaultNetworkTracker { changes++ }
+
+        tracker.available("100")
+        tracker.reset()
+        tracker.available("101")
+
+        assertThat(changes).isEqualTo(0)
     }
 }
