@@ -2,7 +2,6 @@ package com.openmdm.agent.signals
 
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -216,18 +215,13 @@ class SignalConnection(
 
         const val SUBSCRIBE_BATCH = 8
 
-        private const val AUTHORIZER_NAME = "x-amz-customauthorizer-name"
-
         /**
-         * The WebSocket upgrade. The authorizer name is sent both in the
-         * query (as the URL carries it) and as a header, so the request
-         * works whether a proxy keeps the query or not.
+         * The WebSocket upgrade, to the URL exactly as the ticket gives it.
+         * An AWS IoT authorizer name stays in the query only: AWS IoT refuses
+         * an upgrade that also carries it as a header (403 "Missing
+         * authentication", the authorizer never runs).
          */
-        internal fun upgradeRequest(url: String): Request {
-            val builder = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "mqtt")
-            val httpUrl = url.replaceFirst(Regex("^ws"), "http").toHttpUrlOrNull()
-            httpUrl?.queryParameter(AUTHORIZER_NAME)?.let { builder.header(AUTHORIZER_NAME, it) }
-            return builder.build()
-        }
+        internal fun upgradeRequest(url: String): Request =
+            Request.Builder().url(url).header("Sec-WebSocket-Protocol", "mqtt").build()
     }
 }
