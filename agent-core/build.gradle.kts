@@ -1,8 +1,5 @@
-import com.vanniktech.maven.publish.SonatypeHost
-
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
@@ -21,7 +18,9 @@ android {
     // Kotlin packages stay com.openmdm.agent.*; the namespace only names the
     // generated R class, which must not collide with a host app's.
     namespace = "com.openmdm.agent.core"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         minSdk = 24  // Android 7.0 (Nougat)
@@ -32,10 +31,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildFeatures {
@@ -100,7 +95,7 @@ dependencies {
 
     // Firebase Cloud Messaging: push-delivered commands. The host applies the
     // google-services plugin with its own Firebase project.
-    implementation(platform(libs.firebase.bom))
+    api(platform(libs.firebase.bom))
     api(libs.firebase.messaging)
 
     // Room Database
@@ -121,10 +116,7 @@ dependencies {
     testImplementation(libs.turbine)
     testImplementation(libs.androidx.test.core)
     // Behavioural oracles (laws + model + generated histories + calibrations).
-    // Built with Kotlin 2.4: keep our stdlib and skip its metadata check (below).
-    testImplementation("br.com.zoila.oracles:oracles:0.1.0") {
-        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
-    }
+    testImplementation("br.com.zoila.oracles:oracles:0.1.0")
     testImplementation(libs.androidx.work.testing)
     testImplementation(libs.okhttp.mockwebserver)
 
@@ -138,16 +130,11 @@ dependencies {
     androidTestImplementation(libs.coroutines.test)
 }
 
-// oracles-kt is compiled with a newer Kotlin than this module; its API is plain enough to read.
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    if (name.contains("UnitTest")) compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
-}
-
 // Maven Central through the Central Portal. Coordinates and POM come from
 // gradle.properties (root and module). The release workflow passes the portal
 // token and the signing key as ORG_GRADLE_PROJECT_* variables; without a key
 // (a local publishToMavenLocal) the artifacts go out unsigned.
 mavenPublishing {
-    publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+    publishToMavenCentral(automaticRelease = true)
     if (providers.gradleProperty("signingInMemoryKey").isPresent) signAllPublications()
 }

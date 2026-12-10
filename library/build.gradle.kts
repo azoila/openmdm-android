@@ -1,8 +1,5 @@
-import com.vanniktech.maven.publish.SonatypeHost
-
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
     alias(libs.plugins.maven.publish)
@@ -10,7 +7,9 @@ plugins {
 
 android {
     namespace = "com.openmdm.library"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         minSdk = 24  // Android 7.0 (Nougat)
@@ -46,10 +45,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     packaging {
@@ -90,9 +85,6 @@ dependencies {
 
     // Unit Testing
     testImplementation(libs.junit)
-    testImplementation(libs.junit5.api)
-    testRuntimeOnly(libs.junit5.engine)
-    testImplementation(libs.junit5.params)
     testImplementation(libs.mockk)
     testImplementation(libs.truth)
     testImplementation(libs.robolectric)
@@ -116,6 +108,6 @@ dependencies {
 // token and the signing key as ORG_GRADLE_PROJECT_* variables; without a key
 // (a local publishToMavenLocal) the artifacts go out unsigned.
 mavenPublishing {
-    publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+    publishToMavenCentral(automaticRelease = true)
     if (providers.gradleProperty("signingInMemoryKey").isPresent) signAllPublications()
 }
