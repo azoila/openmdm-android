@@ -267,7 +267,12 @@ class KioskManager private constructor(
     // Lock Task Queries (read-only)
     // ============================================
 
+    /**
+     * Packages allowed in lock task mode. Empty below Android 8.0 (API 26),
+     * which has no getter for the list set with setLockTaskPackages.
+     */
     fun getLockTaskPackages(): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptyList()
         return try {
             devicePolicyManager.getLockTaskPackages(adminComponent)?.toList() ?: emptyList()
         } catch (e: SecurityException) {

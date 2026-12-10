@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.openmdm.agent.service.MDMService
 import java.io.File
@@ -145,11 +147,11 @@ class InstallResultReceiver : BroadcastReceiver() {
 
             // Read merged stdout+stderr (redirectErrorStream prevents deadlock)
             val output = process.inputStream.bufferedReader().readText().trim()
-            val completed = process.waitFor(PM_INSTALL_TIMEOUT_SECS, TimeUnit.SECONDS)
+            val completed = process.waitForCompat(PM_INSTALL_TIMEOUT_SECS)
 
             if (!completed) {
                 Log.w(TAG, "pm install (file) timed out after ${PM_INSTALL_TIMEOUT_SECS}s for $packageName")
-                process.destroyForcibly()
+                process.destroyCompat()
                 return false
             }
 
@@ -193,11 +195,11 @@ class InstallResultReceiver : BroadcastReceiver() {
 
             // Read merged output
             val output = process.inputStream.bufferedReader().readText().trim()
-            val completed = process.waitFor(PM_INSTALL_TIMEOUT_SECS, TimeUnit.SECONDS)
+            val completed = process.waitForCompat(PM_INSTALL_TIMEOUT_SECS)
 
             if (!completed) {
                 Log.w(TAG, "pm install (streaming) timed out after ${PM_INSTALL_TIMEOUT_SECS}s for $packageName")
-                process.destroyForcibly()
+                process.destroyCompat()
                 return false
             }
 
@@ -310,4 +312,30 @@ class InstallResultReceiver : BroadcastReceiver() {
             else -> message ?: "Unknown error (status: $status)"
         }
     }
+}
+
+/**
+ * `Process.waitFor(timeout, unit)` is SDK API only from Android 8.0 (API 26);
+ * below it, poll [Process.exitValue] until the deadline.
+ */
+internal fun Process.waitForCompat(timeoutSecs: Long): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        return waitFor(timeoutSecs, TimeUnit.SECONDS)
+    }
+    val deadline = SystemClock.elapsedRealtime() + timeoutSecs * 1000
+    while (true) {
+        try {
+            exitValue()
+            return true
+        } catch (_: IllegalThreadStateException) {
+            // Still running.
+        }
+        if (SystemClock.elapsedRealtime() >= deadline) return false
+        Thread.sleep(100)
+    }
+}
+
+/** `Process.destroyForcibly()` is SDK API only from Android 8.0 (API 26). */
+internal fun Process.destroyCompat() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) destroyForcibly() else destroy()
 }
