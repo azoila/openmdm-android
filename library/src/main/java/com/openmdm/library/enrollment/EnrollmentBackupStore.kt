@@ -13,7 +13,7 @@ import com.openmdm.library.telemetry.MdmTelemetryHolder
  * ## Motivation
  *
  * The agent's primary enrollment store is a Jetpack DataStore file at
- * `mdm_settings`. On low-cost kiosk hardware (ZK-R32D and similar) an
+ * `mdm_settings`. On low-cost kiosk hardware an
  * unclean power cycle can leave that single file corrupted or zero-length.
  * When the agent comes up and DataStore returns nothing, the enrollment
  * flow concludes the device is unenrolled and starts over — producing the

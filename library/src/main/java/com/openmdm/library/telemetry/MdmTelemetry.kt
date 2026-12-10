@@ -13,11 +13,9 @@ import android.util.Log
  * route lifecycle events and non-fatal exceptions wherever their
  * own telemetry pipeline already goes.
  *
- * The default implementation writes to logcat only. For reference,
- * the midiamob fork installs a Firebase-backed implementation
- * that reports to Crashlytics + Analytics and sets per-device user
- * properties — see
- * `midiamob-solution/apps/mobile/openmdm-android/agent/src/main/java/com/openmdm/agent/telemetry/MdmTelemetry.kt`.
+ * The default implementation writes to logcat only. A host that
+ * already uses Crashlytics, Sentry or similar installs an
+ * implementation forwarding to it with [MdmTelemetryHolder.install].
  *
  * ### Call conventions
  *

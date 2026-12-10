@@ -224,6 +224,9 @@ class HardwareManager private constructor(
      */
     fun setUsbEnabled(enabled: Boolean): Result<Unit> = runCatching {
         require(isDeviceOwner()) { "USB control requires Device Owner" }
+        // addUserRestriction persists in device_policies.xml — skip on API 24-27
+        // to prevent system_server boot deadlock from cross-service binder calls.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return@runCatching
 
         if (enabled) {
             devicePolicyManager.clearUserRestriction(adminComponent, UserManager.DISALLOW_USB_FILE_TRANSFER)

@@ -2,6 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Signature-level permission for cross-app IPC between agent and kiosk app.
+         Both apps must be signed with the same key. Declared in the library module
+         so it's merged into the agent and any app embedding the library. -->
+    <permission
+        android:name="com.openmdm.permission.KIOSK_CONTROL"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.openmdm.permission.KIOSK_CONTROL" />
+
     <!-- Core MDM permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

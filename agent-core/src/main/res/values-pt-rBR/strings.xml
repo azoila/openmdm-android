@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenMDM Agent</string>
+
+    <!-- Enrollment -->
+    <string name="enrollment_title">Cadastro do Dispositivo</string>
+    <string name="enrollment_description">Este dispositivo precisa ser cadastrado no servidor de gerenciamento da sua organização.</string>
+    <string name="enrollment_server_url">URL do Servidor</string>
+    <string name="enrollment_server_url_placeholder">https://mdm.example.com</string>
+    <string name="enrollment_device_code">Código do Dispositivo</string>
+    <string name="enrollment_device_code_placeholder">Ex: ABCD-1234</string>
+    <string name="enrollment_button">Cadastrar Dispositivo</string>
+    <string name="enrollment_button_enrolling">Cadastrando…</string>
+    <string name="enrollment_in_progress">Cadastrando…</string>
+    <string name="enrollment_success">Dispositivo cadastrado com sucesso</string>
+    <string name="enrollment_failed">Falha no cadastro: %1$s</string>
+    <string name="enrollment_enter_code_description">Digite o código fornecido pelo administrador para cadastrar este dispositivo.</string>
+    <string name="enrollment_auto_enrolling">Aplicando a configuração provisionada — cadastrando…</string>
+    <string name="enrollment_device_owner_required">Device Owner Necessário</string>
+    <string name="enrollment_device_owner_description">Este dispositivo precisa ser provisionado como Device Owner antes do cadastro. Entre em contato com o administrador de TI ou re-provisione o dispositivo.</string>
+
+    <!-- Status -->
+    <string name="status_enrolled">Cadastrado</string>
+    <string name="status_pending">Pendente</string>
+    <string name="status_not_enrolled">Não Cadastrado</string>
+    <string name="status_blocked">Bloqueado</string>
+    <string name="last_sync">Última sincronização: %1$s</string>
+    <string name="never_synced">Nunca sincronizado</string>
+
+    <!-- Device Admin -->
+    <string name="device_admin_label">OpenMDM Agent</string>
+    <string name="device_admin_description">Permite que sua organização gerencie este dispositivo, incluindo políticas de segurança, gerenciamento de aplicativos e recursos de proteção.</string>
+    <string name="device_admin_required">Permissões de administrador são necessárias para o funcionamento do MDM.</string>
+    <string name="device_admin_enable">Ativar Administrador</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_service">Serviço MDM</string>
+    <string name="notification_channel_service_desc">Notificações do serviço MDM em segundo plano</string>
+    <string name="notification_channel_commands">Comandos MDM</string>
+    <string name="notification_channel_commands_desc">Notificações de comandos e ações do MDM</string>
+    <string name="notification_service_title">OpenMDM Agent</string>
+    <string name="notification_service_text">Dispositivo gerenciado pela sua organização</string>
+
+    <!-- Errors -->
+    <string name="error_network">Erro de rede. Verifique sua conexão.</string>
+    <string name="error_server">Erro no servidor. Tente novamente mais tarde.</string>
+    <string name="error_unknown">Ocorreu um erro desconhecido.</string>
+    <string name="error_invalid_code">Código inválido. Verifique e tente novamente.</string>
+
+    <!-- Actions -->
+    <string name="action_sync">Sincronizar</string>
+    <string name="action_unenroll">Descadastrar Dispositivo</string>
+    <string name="action_settings">Configurações</string>
+    <string name="action_retry">Tentar Novamente</string>
+
+    <!-- Launcher -->
+    <string name="launcher_loading">Carregando…</string>
+    <string name="launcher_no_apps">Nenhum aplicativo disponível</string>
+
+    <!-- Blocked App Overlay -->
+    <string name="blocked_title">Acesso Negado</string>
+    <string name="blocked_description">Este aplicativo não é permitido pela política da organização.</string>
+    <string name="blocked_continue">Continuar</string>
+    <string name="blocked_admin">Administrador</string>
+
+    <!-- Kiosk app status - after enrollment -->
+    <string name="kiosk_app_waiting_title">Dispositivo Cadastrado!</string>
+    <string name="kiosk_app_waiting_subtitle">Em breve o aplicativo será baixado e instalado</string>
+    <string name="kiosk_app_waiting_description">Aguarde enquanto preparamos seu dispositivo. A instalação do aplicativo será iniciada automaticamente.</string>
+    <string name="kiosk_app_waiting_hint">Certifique-se de que o dispositivo está conectado à internet.</string>
+
+    <!-- Kiosk app download/install progress -->
+    <string name="kiosk_app_downloading_title">Baixando o aplicativo</string>
+    <string name="kiosk_app_downloading_progress">Baixando… %1$d%%</string>
+    <string name="kiosk_app_downloading_preparing">Preparando download…</string>
+
+    <string name="kiosk_app_installing_title">Instalando o aplicativo</string>
+    <string name="kiosk_app_installing_progress">Instalando aplicativo…</string>
+    <string name="kiosk_app_installing_finishing">Finalizando instalação…</string>
+
+    <string name="kiosk_app_installed_title">Aplicativo instalado!</string>
+    <string name="kiosk_app_installed_description">O aplicativo foi instalado com sucesso. Você pode abri-lo abaixo.</string>
+    <string name="kiosk_app_open_button">Abrir aplicativo</string>
+
+    <string name="kiosk_app_error_title">Erro na Instalação</string>
+    <string name="kiosk_app_error_download">Falha ao baixar o aplicativo. Verifique sua conexão.</string>
+    <string name="kiosk_app_error_install">Falha na instalação do aplicativo.</string>
+
+    <!-- Device Info -->
+    <string name="device_id">ID do Dispositivo</string>
+    <string name="device_status">Status</string>
+    <string name="device_last_seen">Visto por último</string>
+
+    <!-- General -->
+    <string name="loading">Carregando…</string>
+    <string name="please_wait">Por favor, aguarde…</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancelar</string>
+    <string name="close">Fechar</string>
+</resources>

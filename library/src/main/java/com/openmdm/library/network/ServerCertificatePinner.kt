@@ -35,21 +35,25 @@ import okhttp3.CertificatePinner
  *
  * The result looks like `sha256/AbCdEf...=`.
  *
- * ## Rotation
+ * ## What to pin
  *
- * Certificates expire, and a stale pin bricks the fleet's ability to talk to
- * the server. Always ship a **backup pin** for the certificate you plan to
- * rotate *to*: the client accepts either, so you can rotate the server and then
- * ship a build that drops the old pin. Shipping only one pin means an expiry is
- * an outage you cannot fix remotely — the devices can no longer reach you.
+ * Pin **trust anchors** (the root CAs your chain ends in), never the leaf or an
+ * intermediate. Managed CAs such as AWS ACM replace both on every renewal: a
+ * production fleet that pinned leaf + intermediate lost its server on
+ * 2026-11-11 when ACM renewed from a new intermediate with a new key, and no
+ * server-side change could reach devices that refused the connection. Roots
+ * live until the late 2030s. For ACM, [AMAZON_TRUST_ANCHOR_PINS] is the set.
+ *
+ * If you do pin something shorter-lived, always ship a **backup pin** for the
+ * certificate you plan to rotate *to*: the client accepts any listed pin, so
+ * you can rotate the server and then ship a build that drops the old one.
  *
  * ## Usage
  *
  * ```kotlin
  * val pinner = ServerCertificatePinner.create(
  *     host = "mdm.example.com",
- *     primaryPin = "sha256/AbCd...=",
- *     backupPin = "sha256/EfGh...=",   // the cert you will rotate to
+ *     pins = ServerCertificatePinner.AMAZON_TRUST_ANCHOR_PINS.toList(),
  * )
  * OkHttpClient.Builder()
  *     .apply { pinner?.let { certificatePinner(it) } }
@@ -63,6 +67,33 @@ import okhttp3.CertificatePinner
 object ServerCertificatePinner {
 
     /**
+     * SPKI pins of the trust anchors AWS ACM certificates chain to: Amazon
+     * Root CA 1-4 and Starfield Services Root G2 (which cross-signs Amazon
+     * Root CA 1 for older trust stores).
+     */
+    val AMAZON_TRUST_ANCHOR_PINS: Set<String> = setOf(
+        "sha256/++MBgDH5WGvL9Bcn5Be30cRcL0f5O+NyoXuWtQdX1aI=", // Amazon Root CA 1
+        "sha256/f0KW/FtqTjs108NpYj42SrGvOB2PpxIVM8nWxjPqJGE=", // Amazon Root CA 2
+        "sha256/NqvDJlas/GRcYbcWE8S/IceH9cq77kg0jVhZeAPXq8k=", // Amazon Root CA 3
+        "sha256/9+ze1cZgR9KO1kZrVDxA4HQ6voHRCSVNz4RdTCx4U8U=", // Amazon Root CA 4
+        "sha256/KwccWaCgrnaw6tsrrSO61FgLacNgG2MMLq8GE6+oP5I=", // Starfield Services Root G2
+    )
+
+    /** Split a comma-separated pin list, dropping blanks. */
+    fun parsePins(raw: String?): List<String> =
+        raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+    /**
+     * Build a [CertificatePinner] for [host] that accepts any of [pins], or
+     * `null` when the host or the pin list is empty (see the primary/backup
+     * overload for when `null` is acceptable).
+     */
+    fun create(host: String?, pins: List<String>): CertificatePinner? {
+        val distinct = pins.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        return create(host, distinct.firstOrNull(), distinct.drop(1))
+    }
+
+    /**
      * Build a [CertificatePinner], or `null` when pinning is not configured.
      *
      * `null` is a legitimate state for a development build against a local
@@ -74,6 +105,12 @@ object ServerCertificatePinner {
         host: String?,
         primaryPin: String?,
         backupPin: String? = null,
+    ): CertificatePinner? = create(host, primaryPin, listOfNotNull(backupPin))
+
+    private fun create(
+        host: String?,
+        primaryPin: String?,
+        backupPins: List<String>,
     ): CertificatePinner? {
         val resolvedHost = host?.takeIf { it.isNotBlank() }
         val resolvedPin = primaryPin?.takeIf { it.isNotBlank() }
@@ -96,23 +133,23 @@ object ServerCertificatePinner {
             return null
         }
 
-        val resolvedBackup = backupPin?.takeIf { it.isNotBlank() }
+        val resolvedBackups = backupPins.filter { it.isNotBlank() && it != resolvedPin }.distinct()
+        val resolvedBackup = resolvedBackups.firstOrNull()
 
         val builder = CertificatePinner.Builder().add(resolvedHost, resolvedPin)
-        if (resolvedBackup != null) {
-            builder.add(resolvedHost, resolvedBackup)
-        }
+        resolvedBackups.forEach { builder.add(resolvedHost, it) }
 
         Log.i(
             TAG,
             "TLS certificate pinning enabled for $resolvedHost " +
-                "(backup pin: ${resolvedBackup != null})",
+                "(${1 + resolvedBackups.size} pins)",
         )
         MdmTelemetryHolder.event(
             "tls_pinning_enabled",
             mapOf(
                 "host" to resolvedHost,
                 "has_backup_pin" to (resolvedBackup != null),
+                "pin_count" to 1 + resolvedBackups.size,
             ),
         )
         return builder.build()

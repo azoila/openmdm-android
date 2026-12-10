@@ -1,7 +1,7 @@
+import com.android.build.api.variant.BuildConfigField
+
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
-    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
@@ -9,38 +9,21 @@ plugins {
 
 android {
     namespace = "com.openmdm.agent"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "com.openmdm.agent"
-        minSdk = 26
+        minSdk = 24  // Android 7.0 (Nougat)
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // The demo agent ships with each release: same version as the libraries.
+        val releaseVersion = providers.gradleProperty("VERSION_NAME").get()
+        versionName = releaseVersion
+        versionCode = releaseVersion.split('.').take(3)
+            .fold(0) { code, part -> code * 100 + (part.takeWhile(Char::isDigit).toIntOrNull() ?: 0) }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        // Default to emulator localhost - override via gradle property: -PmdmServerUrl=https://your-server.com/mdm
-        buildConfigField("String", "MDM_SERVER_URL", "\"${findProperty("mdmServerUrl") ?: "http://10.0.2.2:3000/mdm"}\"")
-        buildConfigField("String", "DEVICE_SECRET", "\"${findProperty("deviceSecret") ?: "change-me-in-production"}\"")
-
-        // TLS certificate pinning. Empty by default so a freshly-cloned dev
-        // build can talk to a local server with a self-signed cert; when the
-        // host and a primary pin are both set, ServerCertificatePinner turns
-        // pinning on. Release builds MUST supply these — see the
-        // assembleRelease/bundleRelease guard at the bottom of this file.
-        //
-        //   ./gradlew :agent:assembleRelease \
-        //       -PmdmServerHost=mdm.example.com \
-        //       -PmdmServerPin="sha256/AbCd...=" \
-        //       -PmdmServerPinBackup="sha256/EfGh...="
-        buildConfigField("String", "MDM_SERVER_HOST", "\"${findProperty("mdmServerHost") ?: ""}\"")
-        buildConfigField("String", "MDM_SERVER_PIN", "\"${findProperty("mdmServerPin") ?: ""}\"")
-        buildConfigField(
-            "String",
-            "MDM_SERVER_PIN_BACKUP",
-            "\"${findProperty("mdmServerPinBackup") ?: ""}\""
-        )
     }
 
     // Release signing, driven entirely by environment variables so CI can
@@ -83,20 +66,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
-        compose = true
         buildConfig = true
-    }
-
-    testOptions {
-        unitTests {
-            isIncludeAndroidResources = true
-            isReturnDefaultValues = true
-        }
     }
 
     packaging {
@@ -112,70 +83,62 @@ android {
 }
 
 dependencies {
-    // OpenMDM Library
-    implementation(project(":library"))
+    // The agent itself. Everything below is what a host app needs on its own
+    // compile classpath: Hilt for @HiltAndroidApp, WorkManager for the
+    // worker factory, and the BuildConfig-to-AgentConfig mapping.
+    implementation(project(":agent-core"))
 
-    // Core Android
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(libs.androidx.lifecycle.service)
-    implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.security.crypto)
-
-    // Compose
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.ui)
-    implementation(libs.androidx.ui.graphics)
-    implementation(libs.androidx.ui.tooling.preview)
-    implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
-    debugImplementation(libs.androidx.ui.tooling)
-
-    // Networking
-    implementation(libs.retrofit)
-    implementation(libs.retrofit.converter.gson)
-    implementation(libs.okhttp)
-    implementation(libs.okhttp.logging)
-
-    // Dependency Injection
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
     implementation(libs.hilt.work)
     ksp(libs.hilt.work.compiler)
-    implementation(libs.hilt.navigation.compose)
+    implementation(libs.androidx.work.runtime.ktx)
+}
 
-    // Firebase
-    implementation(libs.firebase.messaging)
+/**
+ * The deployment configuration OpenMDMApplication hands to the agent, from
+ * Gradle properties. Defaults suit a local development server.
+ *
+ * TLS pinning is off until both mdmServerHost and a pin are set; release builds
+ * must set them (see the guard at the bottom of this file):
+ *
+ *   ./gradlew :agent:assembleRelease \
+ *       -PmdmServerHost=mdm.example.com \
+ *       -PmdmServerPins="sha256/AbCd...=,sha256/EfGh...="
+ *
+ * Pin trust anchors (roots), never a leaf or an intermediate: managed CAs such
+ * as AWS ACM rotate both on every renewal, and a fleet that pinned leaf +
+ * intermediate was locked out by one renewal. For ACM,
+ * ServerCertificatePinner.AMAZON_TRUST_ANCHOR_PINS lists the roots.
+ * -PmdmServerPin / -PmdmServerPinBackup still work and are added to the list.
+ */
+androidComponents {
+    onVariants { variant ->
+        fun property(name: String, default: String = "") =
+            providers.gradleProperty(name).orNull ?: default
+        fun string(value: String) = BuildConfigField("String", "\"$value\"", null)
 
-    // Room Database
-    implementation(libs.room.runtime)
-    implementation(libs.room.ktx)
-    ksp(libs.room.compiler)
-
-    // Coroutines
-    implementation(libs.coroutines.core)
-    implementation(libs.coroutines.android)
-
-    // Unit Testing
-    testImplementation(libs.junit)
-    testImplementation(libs.mockk)
-    testImplementation(libs.truth)
-    testImplementation(libs.robolectric)
-    testImplementation(libs.coroutines.test)
-    testImplementation(libs.turbine)
-    testImplementation(libs.androidx.test.core)
-    testImplementation(libs.androidx.work.testing)
-
-    // Android Instrumentation Testing
-    androidTestImplementation(libs.androidx.test.core)
-    androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.androidx.test.rules)
-    androidTestImplementation(libs.androidx.test.ext.junit)
-    androidTestImplementation(libs.mockk.android)
-    androidTestImplementation(libs.truth)
-    androidTestImplementation(libs.coroutines.test)
+        variant.buildConfigFields?.apply {
+            put("MDM_SERVER_URL", string(property("mdmServerUrl", "http://10.0.2.2:3000/mdm")))
+            put("DEVICE_SECRET", string(property("deviceSecret", "change-me-in-production")))
+            put("MDM_SERVER_HOST", string(property("mdmServerHost")))
+            put("MDM_SERVER_PINS", string(property("mdmServerPins")))
+            put("MDM_SERVER_PIN", string(property("mdmServerPin")))
+            put("MDM_SERVER_PIN_BACKUP", string(property("mdmServerPinBackup")))
+            // Base64 X.509 SPKI (ECDSA P-256) that verifies signed
+            // pinning-override orders sent by FCM. Blank disables the override.
+            put("PIN_OVERRIDE_PUBLIC_KEY", string(property("mdmPinOverrideKey")))
+            // The app(s) this device exists to run, comma-separated, first
+            // installed wins. Blank = plain launcher.
+            put("KIOSK_APP_PACKAGES", string(property("mdmKioskAppPackages")))
+            // Send manual enrollments as `device_code:<code>` instead of
+            // `manual`, for servers that look the device up by pairing code.
+            put(
+                "DEVICE_CODE_IN_METHOD",
+                BuildConfigField("boolean", (property("mdmDeviceCodeInMethod") == "true").toString(), null),
+            )
+        }
+    }
 }
 
 /**
@@ -200,7 +163,8 @@ tasks.matching { task ->
     // Gradle script object reference, which the configuration cache cannot
     // serialize — these Strings and Boolean can be.
     val serverHost = providers.gradleProperty("mdmServerHost").orNull.orEmpty()
-    val serverPin = providers.gradleProperty("mdmServerPin").orNull.orEmpty()
+    val serverPin = listOf("mdmServerPins", "mdmServerPin")
+        .joinToString("") { providers.gradleProperty(it).orNull.orEmpty() }
     val allowUnpinned = providers.gradleProperty("allowUnpinnedRelease").orNull == "true"
 
     doFirst {
@@ -212,7 +176,7 @@ tasks.matching { task ->
         } else if (serverHost.isBlank() || serverPin.isBlank()) {
             throw GradleException(
                 "Release builds require TLS certificate pinning. Pass -PmdmServerHost and " +
-                    "-PmdmServerPin (see ServerCertificatePinner for how to compute the pin), " +
+                    "-PmdmServerPins (see ServerCertificatePinner for how to compute the pin), " +
                     "or -PallowUnpinnedRelease=true to override for an emergency build."
             )
         }

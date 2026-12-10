@@ -16,10 +16,11 @@ sdk.dir=/path/to/Android/sdk
 
 ## Module Layout
 
-| Module     | Description                                                        |
-| ---------- | ------------------------------------------------------------------ |
-| `:library` | Embeddable MDM SDK — published to JitPack, embed it in your own app |
-| `:agent`   | Full-featured MDM agent app — fork this for a branded agent        |
+| Module        | Description                                                            |
+| ------------- | ---------------------------------------------------------------------- |
+| `:library`    | MDM building blocks, published as `br.com.zoila.openmdm:openmdm-android` |
+| `:agent-core` | The agent as a library, published as `br.com.zoila.openmdm:openmdm-agent` |
+| `:agent`      | Demo app: `:agent-core` configured from Gradle properties              |
 
 ## Building
 
@@ -44,7 +45,7 @@ sdk.dir=/path/to/Android/sdk
 Please also run lint before opening a PR:
 
 ```bash
-./gradlew :library:lintDebug :agent:lintDebug
+./gradlew :library:lintDebug :agent-core:lintDebug :agent:lintDebug
 ```
 
 ## Commit Messages
