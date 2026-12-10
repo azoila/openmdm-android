@@ -90,7 +90,12 @@ class LocalUnlockManager @Inject constructor(
 
     private val limiter: UnlockAttemptLimiter by lazy {
         UnlockAttemptLimiter(clock, store.limiterState()).also {
-            if (store.limiterBoot() != bootCount()) it.restoreAfterReboot()
+            if (store.limiterBoot() != bootCount()) {
+                it.restoreAfterReboot()
+                // Saved against this boot, so an agent restart later in the same boot
+                // does not restart the lockout a second time.
+                store.saveLimiterState(it.state, bootCount())
+            }
         }
     }
 
@@ -99,6 +104,7 @@ class LocalUnlockManager @Inject constructor(
 
     private var challenge: String? = null
     private var timerJob: Job? = null
+    private var lockoutExpiryJob: Job? = null
 
     // --- Provisioning (heartbeat) -----------------------------------------
 
@@ -122,7 +128,10 @@ class LocalUnlockManager @Inject constructor(
     fun currentChallenge(): String =
         challenge ?: LocalUnlockCode.newChallenge().also { challenge = it }
 
-    fun remainingLockoutMs(): Long = limiter.remainingLockoutMs()
+    fun remainingLockoutMs(): Long {
+        expireLockout()
+        return limiter.remainingLockoutMs()
+    }
 
     fun submitCode(typed: String): SubmitResult {
         if (_session.value != null) return SubmitResult.Unlocked
@@ -141,6 +150,7 @@ class LocalUnlockManager @Inject constructor(
             is UnlockAttemptLimiter.Outcome.Rejected -> SubmitResult.Wrong(outcome.attemptsLeft)
             is UnlockAttemptLimiter.Outcome.LockedOut -> {
                 if (outcome.justTriggered) {
+                    armLockoutExpiry()
                     enqueue("local_unlock_locked_out", mapOf("lockouts" to limiter.state.lockouts))
                 }
                 SubmitResult.LockedOut(outcome.remainingMs)
@@ -228,16 +238,40 @@ class LocalUnlockManager @Inject constructor(
 
     /**
      * The agent died with a session open (reboot, crash, update): the session
-     * is over. Put ADB back and report it. Called from the launcher once the
+     * is over. Put ADB back and report it. Also arms the end of a lockout
+     * carried over from before the restart. Called from the launcher once the
      * system is ready (DPM calls during early boot deadlock API 24-27).
      */
     fun recoverAfterRestart() {
+        armLockoutExpiry()
         if (_session.value != null) return
         val leftover = store.session() ?: return
         restoreAdb(leftover)
         store.clearSession()
         Log.i(TAG, "Local unlock session closed after agent restart")
         enqueue("local_unlock_ended", mapOf("reason" to REASON_RESTART, "adbEnabled" to leftover.adbChanged))
+    }
+
+    // --- Lockout expiry --------------------------------------------------------
+
+    /**
+     * Persist the end of the current lockout when it runs out. Without this a
+     * lockout nobody looked at again stays in storage, and the next reboot
+     * (every power cycle, on a device without a battery) restarts it in full.
+     */
+    private fun armLockoutExpiry() {
+        lockoutExpiryJob?.cancel()
+        lockoutExpiryJob = null
+        if (limiter.state.lockedUntil == 0L) return
+        val remaining = limiter.remainingLockoutMs()
+        lockoutExpiryJob = scope.launch {
+            delay(remaining)
+            expireLockout()
+        }
+    }
+
+    private fun expireLockout() {
+        if (limiter.expireIfEnded()) store.saveLimiterState(limiter.state, bootCount())
     }
 
     private fun restoreAdb(saved: LocalUnlockStore.Session?) {

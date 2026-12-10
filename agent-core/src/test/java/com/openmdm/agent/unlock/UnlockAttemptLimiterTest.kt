@@ -65,6 +65,22 @@ class UnlockAttemptLimiterTest {
     }
 
     @Test
+    fun `a lockout that ran out before a reboot stays over`() {
+        val before = UnlockAttemptLimiter({ now })
+        repeat(5) { before.attempt(wrong) }
+        assertThat(before.expireIfEnded()).isFalse()
+        now += BASE_LOCKOUT_MS
+        assertThat(before.expireIfEnded()).isTrue()
+        assertThat(before.expireIfEnded()).isFalse()
+        now = 10L
+        val after = UnlockAttemptLimiter({ now }, before.state).apply { restoreAfterReboot() }
+        assertThat(after.remainingLockoutMs()).isEqualTo(0L)
+        // The lockout count is kept: the next burst escalates.
+        repeat(5) { after.attempt(wrong) }
+        assertThat(after.remainingLockoutMs()).isEqualTo(2 * BASE_LOCKOUT_MS)
+    }
+
+    @Test
     fun `restoring without a lockout changes nothing`() {
         val limiter = UnlockAttemptLimiter({ now }, UnlockAttemptLimiter.State(failures = 2))
         limiter.restoreAfterReboot()

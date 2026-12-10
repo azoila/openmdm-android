@@ -2,6 +2,8 @@ package com.openmdm.agent.unlock
 
 import android.app.Application
 import android.content.Context
+import android.os.Looper
+import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import com.openmdm.agent.data.LocalUnlockKeyResponse
@@ -26,6 +28,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import retrofit2.Response
 import java.util.Base64
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -132,6 +135,27 @@ class LocalUnlockManagerTest {
         repeat(3) { manager.submitCode("00000000") }
         val restarted = newManager()
         assertThat(restarted.submitCode("00000000")).isEqualTo(SubmitResult.Wrong(1))
+    }
+
+    @Test
+    fun `a lockout that ran out is not restarted by the next reboot`() {
+        provision()
+        repeat(5) { manager.submitCode("00000000") }
+        assertThat(store.limiterState().lockedUntil).isGreaterThan(0L)
+        // Nobody opens the unlock screen again; the lockout runs out on its own.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(UnlockAttemptLimiter.BASE_LOCKOUT_MS))
+        assertThat(store.limiterState().lockedUntil).isEqualTo(0L)
+
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, store.limiterBoot() + 1)
+        assertThat(newManager().submitCode("00000000")).isEqualTo(SubmitResult.Wrong(4))
+    }
+
+    @Test
+    fun `a reboot during a lockout still restarts it`() {
+        provision()
+        repeat(5) { manager.submitCode("00000000") }
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, store.limiterBoot() + 1)
+        assertThat(newManager().submitCode(correctCode())).isEqualTo(SubmitResult.LockedOut(UnlockAttemptLimiter.BASE_LOCKOUT_MS))
     }
 
     @Test
