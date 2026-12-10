@@ -25,6 +25,15 @@ package com.openmdm.agent
  *   `device_code:<code>` instead of `manual`, for servers that look devices
  *   up by pairing code.
  * @property httpLogging Log HTTP bodies to logcat. Development only.
+ * @property signals Listen for MQTT signals when the server grants a ticket
+ *   (`GET /agent/signals/ticket`). An older server, or one with the channel
+ *   off, grants none and the agent keeps to push and polling.
+ * @property signalBrokerPins `sha256/...` SPKI pins per broker host, e.g.
+ *   `mapOf("abc-ats.iot.us-east-1.amazonaws.com" to AMAZON_TRUST_ANCHOR_PINS)`.
+ *   The API's [serverPins] are never applied to the broker. A host with no
+ *   entry here is checked against the system trust store only.
+ * @property signalKeepAliveSeconds MQTT keepalive. Each ping costs data on
+ *   cellular; AWS IoT accepts 30 to 1200.
  */
 data class AgentConfig(
     val serverUrl: String,
@@ -35,6 +44,9 @@ data class AgentConfig(
     val kioskAppPackages: List<String> = emptyList(),
     val deviceCodeInMethod: Boolean = false,
     val httpLogging: Boolean = false,
+    val signals: Boolean = true,
+    val signalBrokerPins: Map<String, List<String>> = emptyMap(),
+    val signalKeepAliveSeconds: Int = 240,
 ) {
     companion object {
         /**

@@ -94,6 +94,16 @@ interface MDMApi {
         @Body request: PushTokenRequest
     ): Response<Unit>
 
+    /**
+     * A ticket for this device's MQTT signal topic. `ticket` is null when the
+     * server's signal channel is off or this device may not listen. Servers
+     * without the route answer 404.
+     */
+    @GET("agent/signals/ticket")
+    suspend fun getSignalTicket(
+        @Header("Authorization") token: String
+    ): Response<AgentEnvelope<SignalTicketResponse>>
+
     @POST("agent/events")
     suspend fun reportEvent(
         @Header("Authorization") token: String,
@@ -253,6 +263,10 @@ data class InstalledAppData(
  * action on the client side; adding a new server response path is a
  * matter of picking an existing action.
  */
+data class SignalTicketResponse(
+    val ticket: com.openmdm.agent.signals.SignalTicket?,
+)
+
 data class AgentEnvelope<T>(
     val ok: Boolean,
     val action: String, // "none" | "retry" | "reauth" | "unenroll"
