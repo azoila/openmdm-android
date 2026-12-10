@@ -1,73 +1,27 @@
 package com.openmdm.agent
 
-import android.app.Application
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.os.Build
-import androidx.hilt.work.HiltWorkerFactory
-import androidx.work.Configuration
-import com.openmdm.agent.telemetry.AgentTelemetryHolder
+import com.openmdm.library.network.ServerCertificatePinner
 import dagger.hilt.android.HiltAndroidApp
-import javax.inject.Inject
 
 /**
- * OpenMDM Agent Application class
- *
- * Initializes Hilt dependency injection, notification channels,
- * and WorkManager for background processing.
+ * The demo agent: the agent library configured from Gradle properties
+ * (see agent/build.gradle.kts).
  */
 @HiltAndroidApp
-class OpenMDMApplication : Application(), Configuration.Provider {
+class OpenMDMApplication : OpenMdmAgentApplication() {
 
-    @Inject
-    lateinit var workerFactory: HiltWorkerFactory
-
-    override val workManagerConfiguration: Configuration
-        get() = Configuration.Builder()
-            .setWorkerFactory(workerFactory)
-            .build()
-
-    override fun onCreate() {
-        super.onCreate()
-        // Telemetry goes to logcat unless the app installs its own backend
-        // (Crashlytics, Sentry…) with AgentTelemetryHolder.install().
-        AgentTelemetryHolder.event("app_boot")
-        createNotificationChannels()
-        // No DPM calls here — on API 24-27, DPM binder calls during early boot
-        // deadlock system_server. KioskBootOrchestrator handles stale state clearing
-        // safely after waitForSystemReady().
-    }
-
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val notificationManager = getSystemService(NotificationManager::class.java)
-
-            // Service notification channel
-            val serviceChannel = NotificationChannel(
-                CHANNEL_SERVICE,
-                getString(R.string.notification_channel_service),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_service_desc)
-                setShowBadge(false)
-            }
-            notificationManager.createNotificationChannel(serviceChannel)
-
-            // Commands notification channel
-            val commandsChannel = NotificationChannel(
-                CHANNEL_COMMANDS,
-                getString(R.string.notification_channel_commands),
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = getString(R.string.notification_channel_commands_desc)
-                enableVibration(true)
-            }
-            notificationManager.createNotificationChannel(commandsChannel)
-        }
-    }
-
-    companion object {
-        const val CHANNEL_SERVICE = "mdm_service"
-        const val CHANNEL_COMMANDS = "mdm_commands"
-    }
+    override fun agentConfig() = AgentConfig(
+        serverUrl = BuildConfig.MDM_SERVER_URL,
+        deviceSecret = BuildConfig.DEVICE_SECRET,
+        serverHost = BuildConfig.MDM_SERVER_HOST,
+        serverPins = (
+            ServerCertificatePinner.parsePins(BuildConfig.MDM_SERVER_PINS) +
+                listOf(BuildConfig.MDM_SERVER_PIN, BuildConfig.MDM_SERVER_PIN_BACKUP)
+            ).filter { it.isNotBlank() }.distinct(),
+        pinOverridePublicKey = BuildConfig.PIN_OVERRIDE_PUBLIC_KEY,
+        kioskAppPackages = BuildConfig.KIOSK_APP_PACKAGES.split(',')
+            .map { it.trim() }.filter { it.isNotEmpty() },
+        deviceCodeInMethod = BuildConfig.DEVICE_CODE_IN_METHOD,
+        httpLogging = BuildConfig.DEBUG,
+    )
 }

@@ -24,6 +24,7 @@ rootProject.name = "OpenMDM Android"
 
 // Full-featured MDM agent app (fork this for customization)
 include(":agent")
+include(":agent-core")
 
 // Core MDM library (embed in your own app)
 include(":library")

@@ -1,7 +1,6 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
-    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
@@ -110,17 +109,7 @@ android {
     }
 
     buildFeatures {
-        compose = true
         buildConfig = true
-    }
-
-    testOptions {
-        unitTests {
-            isIncludeAndroidResources = true
-            isReturnDefaultValues = true
-            // Robolectric suites outgrow Gradle's 512 MB test JVM default.
-            all { it.maxHeapSize = "2g" }
-        }
     }
 
     packaging {
@@ -136,77 +125,16 @@ android {
 }
 
 dependencies {
-    // OpenMDM Library
-    implementation(project(":library"))
+    // The agent itself. Everything below is what a host app needs on its own
+    // compile classpath: Hilt for @HiltAndroidApp, WorkManager for the
+    // worker factory, and the BuildConfig-to-AgentConfig mapping.
+    implementation(project(":agent-core"))
 
-    // Core Android
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(libs.androidx.lifecycle.service)
-    implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.security.crypto)
-
-    // Compose
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.ui)
-    implementation(libs.androidx.ui.graphics)
-    implementation(libs.androidx.ui.tooling.preview)
-    implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
-    debugImplementation(libs.androidx.ui.tooling)
-
-    // Networking
-    implementation(libs.retrofit)
-    implementation(libs.retrofit.converter.gson)
-    implementation(libs.okhttp)
-    implementation(libs.okhttp.logging)
-
-    // Dependency Injection
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
     implementation(libs.hilt.work)
     ksp(libs.hilt.work.compiler)
-    implementation(libs.hilt.navigation.compose)
-
-    // Firebase Cloud Messaging: push-delivered commands
-    implementation(platform(libs.firebase.bom))
-    implementation(libs.firebase.messaging)
-
-    // Room Database
-    implementation(libs.room.runtime)
-    implementation(libs.room.ktx)
-    ksp(libs.room.compiler)
-
-    // Coroutines
-    implementation(libs.coroutines.core)
-    implementation(libs.coroutines.android)
-
-    // Unit Testing
-    testImplementation(libs.junit)
-    testImplementation(libs.mockk)
-    testImplementation(libs.truth)
-    testImplementation(libs.robolectric)
-    testImplementation(libs.coroutines.test)
-    testImplementation(libs.turbine)
-    testImplementation(libs.androidx.test.core)
-    // Behavioural oracles (laws + model + generated histories + calibrations).
-    // Built with Kotlin 2.4: keep our stdlib and skip its metadata check (below).
-    testImplementation("br.com.zoila.oracles:oracles:0.1.0") {
-        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
-    }
-    testImplementation(libs.androidx.work.testing)
-    testImplementation(libs.okhttp.mockwebserver)
-
-    // Android Instrumentation Testing
-    androidTestImplementation(libs.androidx.test.core)
-    androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.androidx.test.rules)
-    androidTestImplementation(libs.androidx.test.ext.junit)
-    androidTestImplementation(libs.mockk.android)
-    androidTestImplementation(libs.truth)
-    androidTestImplementation(libs.coroutines.test)
+    implementation(libs.androidx.work.runtime.ktx)
 }
 
 /**
@@ -249,9 +177,4 @@ tasks.matching { task ->
             )
         }
     }
-}
-
-// oracles-kt is compiled with a newer Kotlin than this module; its API is plain enough to read.
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    if (name.contains("UnitTest")) compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
 }

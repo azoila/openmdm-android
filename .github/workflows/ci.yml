@@ -29,9 +29,9 @@ jobs:
       - name: Build, lint and test
         run: >-
           ./gradlew --no-daemon
-          :library:testDebugUnitTest :agent:testDebugUnitTest
-          :library:lintDebug :agent:lintDebug
-          :library:assembleDebug :agent:assembleDebug
+          :library:testDebugUnitTest :agent-core:testDebugUnitTest
+          :library:lintDebug :agent-core:lintDebug :agent:lintDebug
+          :library:assembleDebug :agent-core:assembleDebug :agent:assembleDebug
 
       - name: Upload lint reports
         if: failure()

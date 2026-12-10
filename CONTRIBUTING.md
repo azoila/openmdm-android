@@ -44,7 +44,7 @@ sdk.dir=/path/to/Android/sdk
 Please also run lint before opening a PR:
 
 ```bash
-./gradlew :library:lintDebug :agent:lintDebug
+./gradlew :library:lintDebug :agent-core:lintDebug :agent:lintDebug
 ```
 
 ## Commit Messages
