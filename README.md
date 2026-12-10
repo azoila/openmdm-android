@@ -32,7 +32,7 @@ Requires Android 7.0 (API 24) or newer.
 ```kotlin
 // build.gradle.kts of your app
 dependencies {
-    implementation("br.com.zoila.openmdm:openmdm-agent:0.5.0")
+    implementation("br.com.zoila.openmdm:openmdm-agent:0.6.0")
 }
 ```
 
@@ -122,7 +122,7 @@ you pass `-PallowUnpinnedRelease=true`.
 To add MDM to an existing app without the agent:
 
 ```kotlin
-implementation("br.com.zoila.openmdm:openmdm-android:0.5.0")
+implementation("br.com.zoila.openmdm:openmdm-android:0.6.0")
 ```
 
 ```kotlin
