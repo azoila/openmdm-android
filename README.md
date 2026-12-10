@@ -32,7 +32,7 @@ Requires Android 7.0 (API 24) or newer.
 ```kotlin
 // build.gradle.kts of your app
 dependencies {
-    implementation("br.com.zoila.openmdm:openmdm-agent:0.6.0")
+    implementation("br.com.zoila.openmdm:openmdm-agent:0.6.1")
 }
 ```
 
@@ -98,7 +98,7 @@ With an OpenMDM server that has a signal channel, the agent keeps a
 subscribe-only MQTT-over-WebSocket connection to its own topic
 (`{prefix}/devices/{deviceId}/signals`) and syncs on every message.
 
-- **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password, and an AWS IoT authorizer name in the URL is also sent as a header.
+- **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password. The agent opens the ticket's URL as given, so an AWS IoT authorizer name stays in its query (AWS IoT refuses the upgrade if the name is also sent as a header).
 - **Reconnecting:** when the connection drops, the agent backs off from 5 to 60 seconds with jitter. It syncs once on every new subscription, to catch anything signalled while it was away.
 - **Network changes:** when the default network changes (Wi-Fi to cellular, a new cellular attach, new addresses), the agent reconnects after about a second, at most once every 10 seconds. It doesn't wait for the keepalive to notice the dead socket.
 - **Turning off:** a `null` ticket, or a server without the route, stops the channel until the agent restarts or the device re-enrolls.
@@ -122,7 +122,7 @@ you pass `-PallowUnpinnedRelease=true`.
 To add MDM to an existing app without the agent:
 
 ```kotlin
-implementation("br.com.zoila.openmdm:openmdm-android:0.6.0")
+implementation("br.com.zoila.openmdm:openmdm-android:0.6.1")
 ```
 
 ```kotlin

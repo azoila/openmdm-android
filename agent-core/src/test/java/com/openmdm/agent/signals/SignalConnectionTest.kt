@@ -115,7 +115,8 @@ class SignalConnectionTest {
 
         val upgrade = server.takeRequest()
         assertThat(upgrade.getHeader("Sec-WebSocket-Protocol")).isEqualTo("mqtt")
-        assertThat(upgrade.getHeader("x-amz-customauthorizer-name")).isEqualTo("signals")
+        // Query only: AWS IoT refuses the upgrade when the name is also a header.
+        assertThat(upgrade.getHeader("x-amz-customauthorizer-name")).isNull()
         assertThat(upgrade.requestUrl?.queryParameter("x-amz-customauthorizer-name")).isEqualTo("signals")
 
         val connect = broker.received.first { it.type == 1 }
