@@ -14,8 +14,11 @@ android {
         applicationId = "com.openmdm.agent"
         minSdk = 24  // Android 7.0 (Nougat)
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // The demo agent ships with each release: same version as the libraries.
+        val releaseVersion = providers.gradleProperty("VERSION_NAME").get()
+        versionName = releaseVersion
+        versionCode = releaseVersion.split('.').take(3)
+            .fold(0) { code, part -> code * 100 + (part.takeWhile(Char::isDigit).toIntOrNull() ?: 0) }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

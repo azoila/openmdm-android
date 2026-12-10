@@ -1,9 +1,12 @@
+import com.vanniktech.maven.publish.SonatypeHost
+
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
+    alias(libs.plugins.maven.publish)
 }
 
 /**
@@ -138,4 +141,13 @@ dependencies {
 // oracles-kt is compiled with a newer Kotlin than this module; its API is plain enough to read.
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     if (name.contains("UnitTest")) compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
+}
+
+// Maven Central through the Central Portal. Coordinates and POM come from
+// gradle.properties (root and module). The release workflow passes the portal
+// token and the signing key as ORG_GRADLE_PROJECT_* variables; without a key
+// (a local publishToMavenLocal) the artifacts go out unsigned.
+mavenPublishing {
+    publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+    if (providers.gradleProperty("signingInMemoryKey").isPresent) signAllPublications()
 }

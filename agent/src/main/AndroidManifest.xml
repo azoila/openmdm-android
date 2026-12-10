@@ -17,6 +17,22 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.OpenMDMAgent"
-        tools:targetApi="34" />
+        tools:targetApi="34">
+
+        <!-- The Application supplies WorkManager's configuration (Hilt workers),
+             so WorkManager's startup initializer must go. The library removes it
+             too; lint only accepts the removal in the app's own manifest. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
+
+    </application>
 
 </manifest>

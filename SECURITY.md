@@ -1,13 +1,13 @@
 # Security Policy
 
-This repository contains the **device-side** components of [OpenMDM](https://openmdm.dev): the `:agent` app and the embeddable `:library` SDK for Android. For **server-side** security issues (dashboard, API, `@openmdm/*` packages), please report to the main repository instead: [github.com/azoila/openmdm](https://github.com/azoila/openmdm).
+This repository contains the **device-side** components of [OpenMDM](https://openmdm.dev): the `:agent-core` agent library, the `:library` SDK and the `:agent` demo app for Android. For **server-side** security issues (dashboard, API, `@openmdm/*` packages), please report to the main repository instead: [github.com/azoila/openmdm](https://github.com/azoila/openmdm).
 
 ## Supported Versions
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2   | :x:                |
+| 0.5.x   | :white_check_mark: |
+| < 0.5   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -22,7 +22,7 @@ Please include:
 
 - A description of the vulnerability and its potential impact
 - Steps to reproduce (proof of concept if possible)
-- Affected module (`:agent`, `:library`) and version
+- Affected module (`:agent-core`, `:library`, `:agent`) and version
 - Any suggested mitigation
 
 ## Response Process

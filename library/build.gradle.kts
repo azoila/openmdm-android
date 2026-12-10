@@ -1,9 +1,11 @@
+import com.vanniktech.maven.publish.SonatypeHost
+
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
-    `maven-publish`
+    alias(libs.plugins.maven.publish)
 }
 
 android {
@@ -60,12 +62,6 @@ android {
             )
         }
     }
-
-    publishing {
-        singleVariant("release") {
-            withSourcesJar()
-        }
-    }
 }
 
 dependencies {
@@ -115,42 +111,11 @@ dependencies {
     androidTestImplementation(libs.coroutines.test)
 }
 
-afterEvaluate {
-    publishing {
-        publications {
-            create<MavenPublication>("release") {
-                from(components["release"])
-
-                groupId = "com.github.azoila"
-                artifactId = "openmdm-android"
-                version = findProperty("VERSION_NAME")?.toString() ?: "0.1.0"
-
-                pom {
-                    name.set("OpenMDM Android Library")
-                    description.set("Core MDM library for Android - embed MDM capabilities in your app")
-                    url.set("https://github.com/azoila/openmdm-android")
-
-                    licenses {
-                        license {
-                            name.set("MIT License")
-                            url.set("https://opensource.org/licenses/MIT")
-                        }
-                    }
-
-                    developers {
-                        developer {
-                            id.set("azoila")
-                            name.set("OpenMDM Team")
-                        }
-                    }
-
-                    scm {
-                        connection.set("scm:git:github.com/azoila/openmdm-android.git")
-                        developerConnection.set("scm:git:ssh://github.com/azoila/openmdm-android.git")
-                        url.set("https://github.com/azoila/openmdm-android/tree/main")
-                    }
-                }
-            }
-        }
-    }
+// Maven Central through the Central Portal. Coordinates and POM come from
+// gradle.properties (root and module). The release workflow passes the portal
+// token and the signing key as ORG_GRADLE_PROJECT_* variables; without a key
+// (a local publishToMavenLocal) the artifacts go out unsigned.
+mavenPublishing {
+    publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+    if (providers.gradleProperty("signingInMemoryKey").isPresent) signAllPublications()
 }

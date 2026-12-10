@@ -1,0 +1,65 @@
+# Publishes the libraries to Maven Central when a tag v<version> is pushed:
+#   br.com.zoila.openmdm:openmdm-android   (:library)
+#   br.com.zoila.openmdm:openmdm-agent     (:agent-core)
+#
+# The demo agent APK is a separate workflow (release.yml), attached when the
+# GitHub release for the tag is published.
+#
+# Required secrets (one-time setup):
+#   MAVEN_CENTRAL_USERNAME   Central Portal user token, name part
+#   MAVEN_CENTRAL_PASSWORD   Central Portal user token, password part
+#   SIGNING_KEY              ASCII-armoured GPG private key
+#   SIGNING_KEY_PASSWORD     its passphrase
+# The namespace br.com.zoila must be verified on the Central Portal.
+
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # The tag names the version that goes out; a tag that disagrees with
+      # gradle.properties would publish something else under its name.
+      - name: Tag matches the build version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(sed -n 's/^VERSION_NAME=//p' gradle.properties)
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match VERSION_NAME=$version in gradle.properties"
+            exit 1
+          fi
+
+      - name: Test
+        run: ./gradlew :library:testDebugUnitTest :agent-core:testDebugUnitTest :agent:assembleDebug
+
+      - name: Publish to Maven Central
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: >-
+          ./gradlew --no-configuration-cache
+          :library:publishAndReleaseToMavenCentral
+          :agent-core:publishAndReleaseToMavenCentral
