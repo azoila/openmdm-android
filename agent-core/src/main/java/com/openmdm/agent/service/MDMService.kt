@@ -44,6 +44,12 @@ import com.openmdm.agent.ui.launcher.LauncherActivity
 import com.openmdm.agent.update.SelfUpdateManager
 import com.openmdm.agent.worker.CommandWorker
 import com.openmdm.agent.worker.WorkScheduler
+import com.openmdm.agent.network.PinningOverride
+import com.openmdm.agent.signals.SignalBrokerClient
+import com.openmdm.agent.signals.SignalChannel
+import com.openmdm.agent.signals.SignalConnection
+import com.openmdm.agent.signals.SignalTicketSource
+import com.openmdm.agent.signals.SyncCoalescer
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
@@ -91,6 +97,33 @@ class MDMService : LifecycleService() {
     @Inject
     lateinit var localUnlockManager: LocalUnlockManager
 
+    @Inject
+    lateinit var pinningOverride: PinningOverride
+
+    /**
+     * MQTT signal subscription: on when the server grants a ticket, and every
+     * signal becomes an immediate sync. Push and polling are unaffected.
+     */
+    private val signalChannel by lazy {
+        val config = OpenMdmAgent.config
+        val coalescer = SyncCoalescer(lifecycleScope) { syncNow() }
+        val tickets = SignalTicketSource(mdmApi, mdmRepository)
+        SignalChannel(
+            tickets = { tickets.fetch() },
+            connect = { ticket, onSubscribed, onSignal ->
+                SignalConnection(
+                    httpClient = SignalBrokerClient.create(ticket.url, config.signalBrokerPins, pinningOverride),
+                    keepAliveSeconds = config.signalKeepAliveSeconds,
+                ).run(ticket, onSubscribed, onSignal)
+            },
+            onSync = coalescer::request,
+        )
+    }
+
+    private fun startSignals() {
+        if (OpenMdmAgent.config.signals) signalChannel.start(lifecycleScope)
+    }
+
     private val cleanupHelper by lazy {
         DeviceCleanupHelper(deviceOwnerManager, mdmRepository, workScheduler)
     }
@@ -122,10 +155,14 @@ class MDMService : LifecycleService() {
                         android.util.Log.e("OpenMDM.MDMService", "Self-update recovery failed: ${e.message}")
                     } finally {
                         startHeartbeat()
+                        startSignals()
                     }
                 }
             }
-            ACTION_STOP -> stopHeartbeat()
+            ACTION_STOP -> {
+                stopHeartbeat()
+                signalChannel.stop()
+            }
             ACTION_SYNC_NOW -> syncNow()
             ACTION_SYNC_AFTER_ENROLLMENT -> {
                 android.util.Log.i("OpenMDM.MDMService", "Direct sync after enrollment triggered")
@@ -135,6 +172,8 @@ class MDMService : LifecycleService() {
                     } catch (e: Exception) {
                         android.util.Log.e("OpenMDM.MDMService", "Post-enrollment sync failed: ${e.message}")
                     }
+                    // Enrolled now: there may be a ticket to listen with.
+                    startSignals()
                 }
             }
             ACTION_PROCESS_COMMAND -> {
@@ -1819,6 +1858,7 @@ class MDMService : LifecycleService() {
 
     override fun onDestroy() {
         stopHeartbeat()
+        signalChannel.stop()
         super.onDestroy()
     }
 

@@ -88,6 +88,20 @@ class FleetAgentApp : OpenMdmAgentApplication() {
 | `kioskAppPackages` | The app the device exists to run. The launcher waits for it and opens it, and unenroll removes it. |
 | `deviceCodeInMethod` | Send manual enrollments as `device_code:<code>`, for servers that look devices up by pairing code. |
 | `httpLogging` | Log HTTP bodies. Development only. |
+| `signals` | Listen for MQTT signals when the server grants a ticket (default on). Servers without the ticket route, or with the channel off, grant none. |
+| `signalBrokerPins` | TLS pins per broker host. The server's pins are never applied to the broker. Pin roots; AWS IoT ATS endpoints chain to `AMAZON_TRUST_ANCHOR_PINS`. |
+| `signalKeepAliveSeconds` | MQTT keepalive (default 240). Each ping costs data on cellular. |
+
+### MQTT signals
+
+With an OpenMDM server that has a signal channel, the agent keeps a
+subscribe-only MQTT-over-WebSocket connection to its own topic
+(`{prefix}/devices/{deviceId}/signals`) and syncs on every message.
+
+- **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password, and an AWS IoT authorizer name in the URL is also sent as a header.
+- **Reconnecting:** when the connection drops, the agent backs off from 5 to 60 seconds with jitter. It syncs once on every new subscription, to catch anything signalled while it was away.
+- **Turning off:** a `null` ticket, or a server without the route, stops the channel until the agent restarts or the device re-enrolls.
+- **What it doesn't replace:** FCM, the heartbeat and polling are unchanged. A signal only makes a sync happen sooner, and the pinning-override order still arrives by FCM.
 
 To rebrand, override the library's resources in your app: `app_name` and the
 other strings (English and pt-BR are included), `Theme.OpenMDMAgent`, colors
