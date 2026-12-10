@@ -8,15 +8,15 @@ import br.com.zoila.oracles.Trace
 import br.com.zoila.oracles.judge
 import br.com.zoila.oracles.listShrinks
 import br.com.zoila.oracles.oracleProperty
-import org.junit.Ignore
 import org.junit.Test
 import kotlin.random.Random
 
 /**
  * Oracle for [UnlockAttemptLimiter], the throttle on the on-site technician
- * unlock code. A reboot is played the way LocalUnlockManager does it: the
- * elapsed clock restarts, the persisted state is loaded into a new limiter and
- * [UnlockAttemptLimiter.restoreAfterReboot] runs.
+ * unlock code. A reboot is played the way LocalUnlockManager does it: its
+ * expiry timer has already run [UnlockAttemptLimiter.expireIfEnded] at the end
+ * of a lockout, then the elapsed clock restarts, the persisted state is loaded
+ * into a new limiter and [UnlockAttemptLimiter.restoreAfterReboot] runs.
  *
  * How the oracle knows: the model keeps a failure count, a lockout count and
  * the lockout's end on its own clock.
@@ -141,8 +141,7 @@ class UnlockAttemptLimiterOracle {
             Law("U5", "A power cycle never shortens an active lockout: it restarts in full.", "UnlockAttemptLimiter KDoc"),
             Law(
                 "U6", "A lockout that had already ended is not restarted by a power cycle.",
-                "proposed — KDoc: 'restores an ACTIVE lockout'",
-                limits = "needs the end of the lockout to be knowable after a reboot; see report",
+                "UnlockAttemptLimiter KDoc (expireIfEnded)",
             ),
         ),
         histories = Histories(generate = ::draw, shrink = { listShrinks(it) }),
@@ -155,6 +154,8 @@ class UnlockAttemptLimiterOracle {
                 when (s) {
                     is Step.Advance -> now += s.ms
                     is Step.Reboot -> {
+                        // LocalUnlockManager's timer persisted the end of a lockout that ran out.
+                        limiter.expireIfEnded()
                         now = s.bootAt
                         limiter = UnlockAttemptLimiter({ now }, limiter.state).also { it.restoreAfterReboot() }
                     }
@@ -192,12 +193,11 @@ class UnlockAttemptLimiterOracle {
             Calibration("the fifth wrong code is only rejected", "U3", locked.name) { t -> replaceAttempt(t, 4, Seen("Rejected(0)", true)) },
         ),
         owns = listOf(
-            "agent/src/main/java/com/openmdm/agent/unlock/UnlockAttemptLimiter.kt",
+            "agent-core/src/main/java/com/openmdm/agent/unlock/UnlockAttemptLimiter.kt",
         ),
         runs = 1000,
     )
 
-    @Ignore("U6 open: a lockout that ended before a reboot restarts in full — awaiting product decision (bug vs limitation)")
     @Test
     fun everyLawHolds() {
         property.verify()

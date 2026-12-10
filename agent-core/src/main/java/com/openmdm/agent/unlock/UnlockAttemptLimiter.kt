@@ -9,7 +9,9 @@ package com.openmdm.agent.unlock
  * Pure: the clock is injected (elapsedRealtime on the device). [State] is
  * what the caller persists; after a reboot the elapsed clock restarts, so the
  * caller restores an active lockout as a fresh full lockout (see
- * [restoreAfterReboot]) rather than letting a power cycle clear it.
+ * [restoreAfterReboot]) rather than letting a power cycle clear it. A lockout
+ * that has run out must be cleared and persisted with [expireIfEnded], or the
+ * next reboot cannot tell it apart from an active one and restarts it.
  */
 class UnlockAttemptLimiter(
     private val clock: () -> Long,
@@ -54,6 +56,16 @@ class UnlockAttemptLimiter(
         val duration = lockoutMs(lockouts)
         state = State(failures = 0, lockouts = lockouts, lockedUntil = clock() + duration)
         return Outcome.LockedOut(duration, justTriggered = true)
+    }
+
+    /**
+     * Clears a lockout that has run out. Returns true when the state changed
+     * and must be persisted.
+     */
+    fun expireIfEnded(): Boolean {
+        if (state.lockedUntil == 0L || clock() < state.lockedUntil) return false
+        state = state.copy(lockedUntil = 0L)
+        return true
     }
 
     /** The persisted lockout was set against the previous boot's clock: restart it in full. */
