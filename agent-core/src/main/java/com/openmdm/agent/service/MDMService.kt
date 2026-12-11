@@ -20,6 +20,7 @@ import com.openmdm.agent.data.*
 import com.openmdm.agent.ui.MainActivity
 import com.openmdm.agent.util.AgentDiagnostics
 import com.openmdm.agent.util.GpsProbe
+import com.openmdm.agent.util.NetworkLocation
 import com.openmdm.agent.util.DeviceInfoCollector
 import com.openmdm.agent.util.DeviceOwnerManager
 import com.openmdm.library.command.CommandType
@@ -1329,6 +1330,13 @@ class MDMService : LifecycleService() {
                             this,
                             (command.payload?.get("durationSec") as? Number)?.toInt() ?: GpsProbe.DEFAULT_SECONDS
                         )
+                    )
+                    // Reports the network location provider and, with
+                    // enable=true, tries to turn it on (never turns GPS off).
+                    "networkLocation" -> CommandResult(
+                        true,
+                        "Network location checked",
+                        NetworkLocation.run(this, command.payload?.get("enable") as? Boolean ?: false)
                     )
                     else -> {
                         val customType = command.payload?.get("customType") as? String
