@@ -20,6 +20,12 @@ data class SignalTicket(
     val token: String,
     val topics: List<String>,
     val expiresAt: String,
+    /**
+     * The MQTT client ID to connect with, stable per device, so the broker
+     * replaces a device's stale session when it reconnects. Servers before
+     * @openmdm/core 0.14 send none; a random ID is used then.
+     */
+    val clientId: String? = null,
 )
 
 /**
@@ -36,6 +42,12 @@ class SignalConnection(
     private val keepAliveSeconds: Int = DEFAULT_KEEP_ALIVE_SECONDS,
     private val handshakeTimeoutMs: Long = 15_000,
     private val clientIdPrefix: String = "openmdm-agent-",
+    /**
+     * Milliseconds on a monotonic clock. Never the wall clock: devices that
+     * boot with a wrong date get it corrected while connected, and a jump
+     * back would stretch the keepalive wait by the size of the jump.
+     */
+    private val clock: () -> Long = ::monotonicMillis,
 ) {
 
     /** Why a session ended. */
@@ -164,10 +176,10 @@ class SignalConnection(
             // Keepalive: PINGREQ every keepAlive; give up when the broker has
             // been silent for 1.5x keepAlive, as the broker does for us.
             val keepAliveMs = keepAliveSeconds * 1000L
-            var lastHeard = System.currentTimeMillis()
+            var lastHeard = clock()
             var nextPing = lastHeard + keepAliveMs
             while (true) {
-                val now = System.currentTimeMillis()
+                val now = clock()
                 val deadline = lastHeard + keepAliveMs * 3 / 2
                 if (now >= deadline) return End.TimedOut("keepalive")
                 if (now >= nextPing) {
@@ -178,10 +190,10 @@ class SignalConnection(
                     is End.TimedOut -> continue // time to ping, or to check the deadline
                     is End -> return packet
                     is MqttPacket.Publish -> {
-                        lastHeard = System.currentTimeMillis()
+                        lastHeard = clock()
                         handlePublish(packet, ticket, onSignal, ::send)
                     }
-                    else -> lastHeard = System.currentTimeMillis()
+                    else -> lastHeard = clock()
                 }
             }
         } finally {
@@ -204,12 +216,19 @@ class SignalConnection(
 
     private fun connectPacket(ticket: SignalTicket): ByteArray =
         MqttPackets.connect(
-            clientId = clientIdPrefix + UUID.randomUUID().toString().replace("-", "").take(16),
+            clientId = clientIdFor(ticket),
             keepAliveSeconds = keepAliveSeconds,
             password = ticket.token,
         )
 
+    internal fun clientIdFor(ticket: SignalTicket): String =
+        ticket.clientId?.takeIf { CLIENT_ID.matches(it) }
+            ?: (clientIdPrefix + UUID.randomUUID().toString().replace("-", "").take(16))
+
     companion object {
+        /** What the server may hand out as a client ID (as @openmdm/core checks it). */
+        private val CLIENT_ID = Regex("^[A-Za-z0-9_.:-]{1,128}$")
+
         /** AWS IoT accepts 30–1200 s. Measure data use on cellular before lowering it. */
         const val DEFAULT_KEEP_ALIVE_SECONDS = 240
 
@@ -225,3 +244,6 @@ class SignalConnection(
             Request.Builder().url(url).header("Sec-WebSocket-Protocol", "mqtt").build()
     }
 }
+
+/** Milliseconds since an arbitrary point; only differences mean anything. */
+internal fun monotonicMillis(): Long = System.nanoTime() / 1_000_000
