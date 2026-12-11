@@ -98,8 +98,9 @@ With an OpenMDM server that has a signal channel, the agent keeps a
 subscribe-only MQTT-over-WebSocket connection to its own topic
 (`{prefix}/devices/{deviceId}/signals`) and syncs on every message.
 
-- **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password. The agent opens the ticket's URL as given, so an AWS IoT authorizer name stays in its query (AWS IoT refuses the upgrade if the name is also sent as a header).
+- **Connecting:** each attempt fetches a fresh ticket from `GET /agent/signals/ticket`. The ticket is the MQTT password, and the agent connects with the client ID the server grants (stable per device, so the broker drops a stale session when the device reconnects; servers before `@openmdm/core` 0.14 grant none and a random ID is used). The agent opens the ticket's URL as given, so an AWS IoT authorizer name stays in its query (AWS IoT refuses the upgrade if the name is also sent as a header).
 - **Reconnecting:** when the connection drops, the agent backs off from 5 to 60 seconds with jitter. It syncs once on every new subscription, to catch anything signalled while it was away.
+- **Restarts:** if Android kills and restarts the agent's service, the heartbeat and the signal channel start again with it. Timeouts use a monotonic clock, so a device whose date is corrected while connected keeps its keepalive.
 - **Network changes:** when the default network changes (Wi-Fi to cellular, a new cellular attach, new addresses), the agent reconnects after about a second, at most once every 10 seconds. It doesn't wait for the keepalive to notice the dead socket.
 - **Turning off:** a `null` ticket, or a server without the route, stops the channel until the agent restarts or the device re-enrolls.
 - **What it doesn't replace:** FCM, the heartbeat and polling are unchanged. A signal only makes a sync happen sooner, and the pinning-override order still arrives by FCM.
