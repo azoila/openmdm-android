@@ -150,6 +150,20 @@ class LauncherViewModelTest {
     // ============================================
 
     @Test
+    fun `an enrolled device whose state is already loaded does not crash on construction`() = runTest(testDispatcher) {
+        // On the device viewModelScope runs on Main.immediate and DataStore has
+        // the state cached, so init's collector reaches the kiosk-app check
+        // before the constructor finishes. It used to read kioskApps before
+        // that property was initialized (NPE about 35 s after every boot).
+        Dispatchers.setMain(kotlinx.coroutines.test.UnconfinedTestDispatcher(testDispatcher.scheduler))
+
+        viewModel = createViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(viewModel.screenState.value).isNotNull()
+    }
+
+    @Test
     fun `initial state has correct defaults`() = runTest(testDispatcher) {
         viewModel = createViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
