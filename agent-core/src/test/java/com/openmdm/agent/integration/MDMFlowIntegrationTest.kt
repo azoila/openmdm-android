@@ -332,7 +332,7 @@ class MDMFlowIntegrationTest {
     // ============================================
 
     @Test
-    fun `heartbeat updates policy version when received`() = runTest {
+    fun `heartbeat hands a new policy to the service without recording its version`() = runTest {
         val enrolledState = EnrollmentState(
             isEnrolled = true,
             deviceId = testDeviceId,
@@ -362,7 +362,10 @@ class MDMFlowIntegrationTest {
         val result = worker.doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        coVerify { mdmRepository.updatePolicyVersion("2.0") }
+        // Recorded by MDMService only once applied.
+        coVerify(exactly = 0) { mdmRepository.updatePolicyVersion(any()) }
+        val started = org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).nextStartedService
+        assertThat(started.action).isEqualTo(com.openmdm.agent.service.MDMService.ACTION_APPLY_POLICY)
     }
 
     // ============================================

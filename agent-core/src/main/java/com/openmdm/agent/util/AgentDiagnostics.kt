@@ -51,6 +51,7 @@ object AgentDiagnostics {
         put("storage") { storage(context) }
         put("memory") { memory(context) }
         put("kioskApps") { kioskApps(context) }
+        put("build") { build(context) }
         // Legacy key: earlier servers and dashboards read the same list as "players".
         put("players") { kioskApps(context) }
         return out
@@ -125,6 +126,42 @@ object AgentDiagnostics {
             "thresholdBytes" to info.threshold
         )
     }
+
+    /**
+     * How the system image is signed. Builds signed with the public AOSP test
+     * keys let any app signed with that platform key run as the system user,
+     * which matters both for what a fleet tool can do and for device security.
+     */
+    private fun build(context: Context): Map<String, Any?> {
+        val out = linkedMapOf<String, Any?>(
+            "type" to Build.TYPE,
+            "tags" to Build.TAGS,
+            "fingerprint" to Build.FINGERPRINT
+        )
+        try {
+            @Suppress("DEPRECATION")
+            @SuppressLint("PackageManagerGetSignatures")
+            val info = context.packageManager.getPackageInfo("android", PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            val cert = info.signatures?.firstOrNull()?.toByteArray()
+            if (cert != null) {
+                val sha = sha256Hex(cert)
+                out["platformCertSha256"] = sha
+                out["platformCertIsAospTestKey"] = sha == AOSP_PLATFORM_TEST_CERT_SHA256
+            }
+        } catch (e: Exception) {
+            // Unreadable: leave the certificate out.
+        }
+        return out
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /** SHA-256 of AOSP's public build/target/product/security/platform.x509.pem. */
+    internal const val AOSP_PLATFORM_TEST_CERT_SHA256 =
+        "c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8"
 
     private fun kioskApps(context: Context): List<Map<String, Any?>> {
         val pm = context.packageManager

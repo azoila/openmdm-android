@@ -20,6 +20,7 @@ import com.openmdm.agent.data.*
 import com.openmdm.agent.ui.MainActivity
 import com.openmdm.agent.util.AgentDiagnostics
 import com.openmdm.agent.util.GpsProbe
+import com.openmdm.agent.util.NetworkLocation
 import com.openmdm.agent.util.DeviceInfoCollector
 import com.openmdm.agent.util.DeviceOwnerManager
 import com.openmdm.library.command.CommandType
@@ -54,6 +55,10 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import com.openmdm.agent.policy.PolicyFingerprint
+import com.openmdm.agent.telemetry.AgentTelemetryHolder
 import java.text.SimpleDateFormat
 import java.util.*
 import javax.inject.Inject
@@ -120,6 +125,9 @@ class MDMService : LifecycleService() {
         )
     }
 
+    /** Keeps a command delivered by several channels from running twice. */
+    private val commandGuard = CommandGuard()
+
     /** A new default network: the open signal socket may be dead, so reconnect now. */
     private val networkWatcher by lazy {
         com.openmdm.agent.signals.NetworkChangeWatcher(this) { signalChannel.networkChanged() }
@@ -155,7 +163,12 @@ class MDMService : LifecycleService() {
     }
 
     private var heartbeatJob: Job? = null
+
+    /** elapsedRealtime when the last post-enrollment sync started; null if none or it failed. */
+    @Volatile
+    private var lastEnrollmentSyncAt: Long? = null
     private var heartbeatInterval: Long = DEFAULT_HEARTBEAT_INTERVAL
+    private val policyApplyMutex = Mutex()
 
     private val pendingInstalls = PendingInstalls()
 
@@ -188,20 +201,40 @@ class MDMService : LifecycleService() {
             }
             ACTION_SYNC_NOW -> syncNow()
             ACTION_SYNC_AFTER_ENROLLMENT -> {
+                // Boot fires this from several places at once (boot receiver,
+                // launcher onCreate and onNewIntent): one sync covers them all.
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!shouldRunEnrollmentSync(now, lastEnrollmentSyncAt)) {
+                    android.util.Log.d("OpenMDM.MDMService", "Sync after enrollment already ran or running, skipping")
+                    return START_STICKY
+                }
+                lastEnrollmentSyncAt = now
                 android.util.Log.i("OpenMDM.MDMService", "Direct sync after enrollment triggered")
                 lifecycleScope.launch {
                     try {
                         sendHeartbeat()
                     } catch (e: Exception) {
+                        // Failed: let the next trigger try again straight away.
+                        lastEnrollmentSyncAt = null
                         android.util.Log.e("OpenMDM.MDMService", "Post-enrollment sync failed: ${e.message}")
                     }
                     // Enrolled now: there may be a ticket to listen with.
                     startSignals()
                 }
             }
+            ACTION_APPLY_POLICY -> {
+                intent.getStringExtra(EXTRA_POLICY)?.let { json ->
+                    try {
+                        applyPolicy(Gson().fromJson(json, PolicyResponse::class.java), force = false)
+                    } catch (e: Exception) {
+                        android.util.Log.e("OpenMDM.MDMService", "Unreadable policy hand-over: ${e.message}")
+                    }
+                }
+            }
             ACTION_PROCESS_COMMAND -> {
                 val commandJson = intent.getStringExtra(EXTRA_COMMAND)
-                commandJson?.let { processIncomingCommand(it) }
+                val fromWorker = intent.getBooleanExtra(EXTRA_FROM_WORKER, false)
+                commandJson?.let { processIncomingCommand(it, fromWorker) }
             }
             ACTION_INSTALL_COMPLETE -> {
                 val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME)
@@ -349,7 +382,10 @@ class MDMService : LifecycleService() {
 
             while (isActive) {
                 try {
-                    sendHeartbeat()
+                    // Not forced: an unchanged policy is skipped by its
+                    // fingerprint, so the loop no longer re-applies it (and
+                    // re-pushes app restrictions) every interval.
+                    sendHeartbeat(forcePolicy = false)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -375,7 +411,12 @@ class MDMService : LifecycleService() {
         android.util.Log.d("OpenMDM.MDMService", "Immediate sync triggered")
     }
 
-    private suspend fun sendHeartbeat() {
+    /**
+     * @param forcePolicy apply the returned policy even when its fingerprint
+     *   matches the last applied one. True for boot/enrollment sync and the
+     *   `sync` command (re-assert the policy); false for the poll loop.
+     */
+    private suspend fun sendHeartbeat(forcePolicy: Boolean = true) {
         val state = mdmRepository.getEnrollmentState()
         if (!state.isEnrolled || state.token == null || state.deviceId == null) return
 
@@ -430,10 +471,8 @@ class MDMService : LifecycleService() {
                     processCommand(command, state.token)
                 }
 
-                body.policyUpdate?.let { policy ->
-                    policy.version?.let { mdmRepository.updatePolicyVersion(it) }
-                    applyPolicy(policy)
-                }
+                // The version is recorded by applyPolicyNow once applied.
+                body.policyUpdate?.let { policy -> applyPolicy(policy, force = forcePolicy) }
 
                 body.policyUpdate?.settings?.get("heartbeatInterval")?.let { interval ->
                     (interval as? Number)?.let {
@@ -469,13 +508,30 @@ class MDMService : LifecycleService() {
         }
     }
 
-    private suspend fun processCommand(command: CommandResponse, token: String) {
+    /**
+     * @param fromWorker true when this is the persisted copy handed back by
+     *   its CommandWorker (the one that runs it); false for a delivery from
+     *   the server (heartbeat or push).
+     */
+    private suspend fun processCommand(command: CommandResponse, token: String, fromWorker: Boolean = false) {
         val commandType = normalizeCommandType(command.type)
+
+        // Push and signal can each trigger a heartbeat that returns the same
+        // command before its ack lands. Immediate commands are never
+        // persisted, so remember their ids for a while instead.
+        // Push-built wipe/lock commands carry no id (Gson leaves it null).
+        val commandId: String? = command.id
+        fun duplicateImmediate(): Boolean {
+            if (fromWorker || commandId.isNullOrBlank() || commandGuard.claimDelivery(commandId)) return false
+            android.util.Log.i("OpenMDM.MDMService", "Command ${command.id} already handled, skipping duplicate delivery")
+            return true
+        }
 
         // Unenroll/free_device commands execute immediately — cannot go through WorkManager
         // because cleanup cancels all work
         val customAction = if (commandType == "custom") command.payload?.get("action") as? String else null
         if (customAction == "unenroll" || customAction == "free_device") {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing $customAction command ${command.id} immediately")
             executeCommandImmediately(command, token)
             return
@@ -483,6 +539,7 @@ class MDMService : LifecycleService() {
 
         // Critical commands execute immediately without WorkManager
         if (commandType in CommandWorker.CRITICAL_COMMANDS) {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing critical command ${command.id} (type: $commandType) immediately")
             executeCommandImmediately(command, token)
             return
@@ -491,6 +548,7 @@ class MDMService : LifecycleService() {
         // Kiosk commands execute immediately — they emit events to KioskEventBus
         // and enterKiosk must launch LauncherActivity for foreground lock task entry
         if (commandType == "enterKiosk" || commandType == "exitKiosk") {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing kiosk command ${command.id} (type: $commandType) immediately")
             executeCommandImmediately(command, token)
             return
@@ -503,7 +561,13 @@ class MDMService : LifecycleService() {
                 android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} already ${existingCommand.status}, skipping")
                 return
             }
-            android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} in database (status: ${existingCommand.status}), executing directly")
+            if (!fromWorker) {
+                // Already persisted and scheduled: its CommandWorker runs it.
+                // Running it here too executed every such command twice.
+                android.util.Log.i("OpenMDM.MDMService", "Command ${command.id} already scheduled (status: ${existingCommand.status}), skipping duplicate delivery")
+                return
+            }
+            android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} handed back by its worker (status: ${existingCommand.status}), executing")
             executeCommandImmediately(command, token)
             return
         }
@@ -542,6 +606,24 @@ class MDMService : LifecycleService() {
      * Used for wipe, lock, factoryReset, etc. that must execute ASAP.
      */
     private suspend fun executeCommandImmediately(command: CommandResponse, token: String) {
+        // Push-built wipe/lock commands carry no id (Gson leaves it null).
+        val commandId: String? = command.id
+        if (commandId.isNullOrBlank()) {
+            executeCommandOnce(command, token)
+            return
+        }
+        if (!commandGuard.startRun(commandId)) {
+            android.util.Log.i("OpenMDM.MDMService", "Command $commandId already running, skipping")
+            return
+        }
+        try {
+            executeCommandOnce(command, token)
+        } finally {
+            commandGuard.endRun(commandId)
+        }
+    }
+
+    private suspend fun executeCommandOnce(command: CommandResponse, token: String) {
         // Acknowledge receipt. Non-fatal, like every other ack: when the
         // server is unreachable (e.g. the 2026-11-11 pinning lockout) the
         // command must still run. A throw here used to skip execution,
@@ -1330,6 +1412,13 @@ class MDMService : LifecycleService() {
                             (command.payload?.get("durationSec") as? Number)?.toInt() ?: GpsProbe.DEFAULT_SECONDS
                         )
                     )
+                    // Reports the network location provider and, with
+                    // enable=true, tries to turn it on (never turns GPS off).
+                    "networkLocation" -> CommandResult(
+                        true,
+                        "Network location checked",
+                        NetworkLocation.run(this, command.payload?.get("enable") as? Boolean ?: false)
+                    )
                     else -> {
                         val customType = command.payload?.get("customType") as? String
                         CommandResult(false, "Custom command '$customType' (action: $action) not implemented")
@@ -1623,7 +1712,7 @@ class MDMService : LifecycleService() {
         stopSelf()
     }
 
-    private fun processIncomingCommand(commandJson: String) {
+    private fun processIncomingCommand(commandJson: String, fromWorker: Boolean = false) {
         lifecycleScope.launch {
             try {
                 android.util.Log.d("OpenMDM.MDMService", "Processing incoming command: $commandJson")
@@ -1643,226 +1732,254 @@ class MDMService : LifecycleService() {
                 }
 
                 // Process the command
-                processCommand(command, state.token)
+                processCommand(command, state.token, fromWorker)
             } catch (e: Exception) {
                 android.util.Log.e("OpenMDM.MDMService", "Error processing incoming command: ${e.message}", e)
             }
         }
     }
 
-    private fun applyPolicy(policy: PolicyResponse) {
-        // Convert to typed PolicySettings
-        val settings = PolicyMapper.fromMap(policy.settings)
+    /**
+     * Apply [policy] in the background. With [force] false (policy handed over
+     * by the HeartbeatWorker, or returned to the poll loop) it is skipped when
+     * it is the policy last applied; with [force] true (boot/enrollment sync,
+     * `sync` command) it is re-applied.
+     */
+    private fun applyPolicy(policy: PolicyResponse, force: Boolean) {
+        lifecycleScope.launch { applyPolicyNow(policy, force) }
+    }
 
-        lifecycleScope.launch {
-            try {
-                // Notify LauncherActivity to handle kiosk mode safely via event bus
-                val kioskApp = settings.mainApp
-                if (settings.kioskMode && kioskApp != null) {
-                    kioskEventBus.emit(KioskEvent.PolicyUpdated(
-                        kioskEnabled = true,
-                        mainApp = kioskApp
-                    ))
+    /**
+     * Apply [policy] and, only if every step got through, record its version
+     * and fingerprint as applied. The version the heartbeat reports is
+     * therefore the one this device actually runs. Serialized: the boot sync
+     * and a worker hand-over can arrive together.
+     */
+    private suspend fun applyPolicyNow(policy: PolicyResponse, force: Boolean): Boolean = policyApplyMutex.withLock {
+        val fingerprint = PolicyFingerprint.of(policy.version, policy.settings)
+        if (!force && !PolicyFingerprint.needsApply(fingerprint, mdmRepository.getAppliedPolicyFingerprint())) {
+            return@withLock true
+        }
 
-                    // Push updated restrictions to kiosk app via RestrictionsManager
-                    if (deviceOwnerManager.isDeviceOwner()) {
-                        try {
-                            val state = mdmRepository.getEnrollmentState()
-                            val configJson = Gson().toJson(policy.settings)
-                            val restrictions = deviceOwnerManager.buildKioskRestrictions(
-                                lockTaskEnabled = settings.kioskMode,
-                                serverUrl = state.serverUrl,
-                                deviceId = state.deviceId,
-                                kioskConfigJson = configJson
-                            )
-                            deviceOwnerManager.pushApplicationRestrictions(kioskApp, restrictions)
-                        } catch (e: Exception) {
-                            android.util.Log.w("OpenMDM.MDMService",
-                                "Failed to push restrictions to kiosk app (non-fatal): ${e.message}")
-                        }
-                    }
-                }
+        try {
+            // Convert to typed PolicySettings
+            val settings = PolicyMapper.fromMap(policy.settings)
 
-                // Apply hardware controls
-                val hardwareManager = deviceOwnerManager.getHardwareManager()
-                settings.wifiEnabled?.let { hardwareManager.setWifiEnabled(it) }
-                settings.bluetoothEnabled?.let { hardwareManager.setBluetoothEnabled(it) }
-                settings.gpsEnabled?.let { hardwareManager.setGpsEnabled(it) }
-                settings.usbEnabled?.let { hardwareManager.setUsbEnabled(it) }
+            // Notify LauncherActivity to handle kiosk mode safely via event bus
+            val kioskApp = settings.mainApp
+            if (settings.kioskMode && kioskApp != null) {
+                kioskEventBus.emit(KioskEvent.PolicyUpdated(
+                    kioskEnabled = true,
+                    mainApp = kioskApp
+                ))
 
-                // Start hardware enforcement if any settings defined
-                if (settings.wifiEnabled != null || settings.bluetoothEnabled != null ||
-                    settings.gpsEnabled != null || settings.usbEnabled != null) {
-                    val hardwarePolicy = com.openmdm.library.policy.HardwarePolicy.fromPolicySettings(settings)
-                    hardwareManager.startEnforcement(hardwarePolicy)
-                }
-
-                // Apply screen settings
-                val screenManager = deviceOwnerManager.getScreenManager()
-                // setScreenCaptureDisabled writes to device_policies.xml — skip on API 24-27
-                if (settings.screenshotDisabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    screenManager.setScreenshotDisabled(true)
-                }
-                // setScreenTimeout/setBrightness use Settings.System (safe, no DPM state)
-                settings.screenTimeoutSeconds?.let { screenManager.setScreenTimeout(it) }
-                settings.brightnessLevel?.let { screenManager.setBrightness(it) }
-
-                // Apply restrictions — SKIP on API 24-27 (SOFT_KIOSK).
-                // User restrictions persist in device_policies.xml and cause system_server
-                // boot deadlock on API 24-27. On these versions, kiosk confinement relies
-                // on immersive mode + launcher shell instead of DPM restrictions.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    if (settings.restrictions.isNotEmpty()) {
-                        val restrictionManager = deviceOwnerManager.getRestrictionManager()
-                        settings.restrictions.forEach { restriction ->
-                            restrictionManager.setRestriction(restriction, true)
-                        }
-                    }
-
-                    val restrictionManager = deviceOwnerManager.getRestrictionManager()
-                    if (settings.disallowInstallApps) {
-                        restrictionManager.setRestriction(UserManager.DISALLOW_INSTALL_APPS, true)
-                    }
-                    if (settings.disallowUninstallApps) {
-                        restrictionManager.setRestriction(UserManager.DISALLOW_UNINSTALL_APPS, true)
-                    }
-                    if (settings.disallowFactoryReset) {
-                        restrictionManager.setRestriction(UserManager.DISALLOW_FACTORY_RESET, true)
-                    }
-                    if (settings.disallowDebugging) {
-                        restrictionManager.setRestriction(UserManager.DISALLOW_DEBUGGING_FEATURES, true)
-                    }
-                    if (settings.disallowCamera) {
-                        deviceOwnerManager.setCameraDisabled(true)
-                    }
-                } else {
-                    android.util.Log.i("OpenMDM.MDMService",
-                        "Skipping DPM restrictions on API ${Build.VERSION.SDK_INT} (SOFT_KIOSK) to prevent boot deadlock")
-                }
-
-                // Apply the password policy.
-                //
-                // PolicySettings has declared expiration, history, complexity
-                // minimums and a failed-attempt limit all along, and only quality
-                // and minimum length were ever applied. The rest were parsed,
-                // typed, and dropped — so an operator could set "passwords expire
-                // every 90 days", watch it save, and manage a fleet whose passwords
-                // never expired.
-                val passwordFailures = deviceOwnerManager.applyPasswordPolicy(settings)
-                if (passwordFailures.isNotEmpty()) {
-                    // One rule an OEM rejects must not silently take the rest down
-                    // with it, but it must be visible.
-                    Log.w(TAG, "Password policy partially applied; failed: ${passwordFailures.keys}")
-                }
-
-                // Install certificates the policy carries.
-                //
-                // EapConfig has always declared caCertificate / clientCertificate /
-                // clientKey, and NetworkManager only ever applied identity and
-                // anonymousIdentity — so a WPA2-Enterprise network needing a client
-                // certificate simply could not be joined, and an EAP network with no
-                // CA pinned validated against nothing.
-                settings.certificates.forEach { cert ->
-                    val certManager = deviceOwnerManager.getCertificateManager()
-                    val alias = cert.alias
-                    val privateKey = cert.privateKey
-                    val result = if (privateKey != null && alias != null) {
-                        certManager.installClientCertificate(
-                            alias = alias,
-                            certificatePem = cert.certificate,
-                            privateKeyPem = privateKey,
+                // Push updated restrictions to kiosk app via RestrictionsManager
+                if (deviceOwnerManager.isDeviceOwner()) {
+                    try {
+                        val state = mdmRepository.getEnrollmentState()
+                        val configJson = Gson().toJson(policy.settings)
+                        val restrictions = deviceOwnerManager.buildKioskRestrictions(
+                            lockTaskEnabled = settings.kioskMode,
+                            serverUrl = state.serverUrl,
+                            deviceId = state.deviceId,
+                            kioskConfigJson = configJson
                         )
-                    } else {
-                        certManager.installCaCertificate(cert.certificate)
-                    }
-                    result.onFailure { Log.w(TAG, "Certificate install failed", it) }
-                }
-
-                // Apply the OS update policy, so a kiosk does not reboot
-                // mid-transaction because Google shipped a patch.
-                settings.osUpdatePolicy?.let { policy ->
-                    deviceOwnerManager.getSystemUpdateManager()
-                        .setPolicy(policy.toOsUpdatePolicy())
-                        .onFailure { Log.w(TAG, "OS update policy failed", it) }
-                }
-
-                // Push managed configurations to third-party apps. This is how
-                // Android Enterprise configures an app that knows nothing about MDM.
-                settings.managedConfigurations.forEach { (packageName, config) ->
-                    deviceOwnerManager.getManagedConfigurationManager()
-                        .setConfiguration(packageName, config)
-                        .onFailure { Log.w(TAG, "Managed config failed for $packageName", it) }
-                }
-
-                // Apply WiFi networks
-                if (settings.wifiNetworks.isNotEmpty()) {
-                    val networkManager = deviceOwnerManager.getNetworkManager()
-                    settings.wifiNetworks.forEach { wifiConfig ->
-                        networkManager.addWifiNetwork(wifiConfig)
+                        deviceOwnerManager.pushApplicationRestrictions(kioskApp, restrictions)
+                    } catch (e: Exception) {
+                        android.util.Log.w("OpenMDM.MDMService",
+                            "Failed to push restrictions to kiosk app (non-fatal): ${e.message}")
                     }
                 }
-
-                // Deploy files
-                if (settings.fileDeployments.isNotEmpty()) {
-                    val fileManager = deviceOwnerManager.getFileDeploymentManager()
-                    settings.fileDeployments.forEach { fileConfig ->
-                        val deployment = FileDeployment(
-                            url = fileConfig.url,
-                            path = fileConfig.path,
-                            hash = fileConfig.hash,
-                            overwrite = fileConfig.overwrite
-                        )
-                        fileManager.deployFileSync(deployment)
-                    }
-                }
-
-                // Apply launcher/app visibility settings.
-                // SKIP on API 24-27: setApplicationHidden() and addPersistentPreferredActivity()
-                // write persistent state to device_policies.xml. On boot, system_server's
-                // loadSettingsLocked() restores this state via cross-service binder calls to PMS
-                // that deadlock on API 24-27.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                    (settings.launcherEnabled || settings.allowedApps.isNotEmpty() ||
-                    settings.blockedApps.isNotEmpty())) {
-
-                    val launcherManager = deviceOwnerManager.getLauncherManager()
-
-                    // Determine visibility mode from launcher settings
-                    val mode = when (settings.launcherMode) {
-                        "allowlist" -> VisibilityMode.ALLOWLIST
-                        "blocklist" -> VisibilityMode.BLOCKLIST
-                        else -> VisibilityMode.DEFAULT
-                    }
-
-                    // Apply app visibility policy
-                    launcherManager.applyVisibilityPolicy(
-                        allowedApps = settings.allowedApps,
-                        blockedApps = settings.blockedApps,
-                        mode = mode
-                    )
-
-                    // Set as default launcher if requested and Device Owner.
-                    if (settings.setAsDefaultLauncher && deviceOwnerManager.isDeviceOwner()) {
-                        val launcherActivity = ComponentName(
-                            this@MDMService,
-                            LauncherActivity::class.java
-                        )
-                        launcherManager.setAsDefaultLauncher(launcherActivity)
-                    }
-
-                    android.util.Log.i("OpenMDM.MDMService", "Applied launcher/app visibility settings")
-                }
-
-                // Always save full policy settings for kiosk mode restoration on boot
-                // This is used by BootReceiver and PackageInstalledReceiver
-                val fullPolicySettings = PolicyMapper.toMap(settings)
-                val fullSettingsJson = com.google.gson.Gson().toJson(fullPolicySettings)
-                mdmRepository.savePolicySettings(fullSettingsJson)
-                android.util.Log.i("OpenMDM.MDMService", "Saved full policy settings (kioskMode=${settings.kioskMode}, mainApp=${settings.mainApp})")
-
-            } catch (e: Exception) {
-                e.printStackTrace()
             }
+
+            // Apply hardware controls
+            val hardwareManager = deviceOwnerManager.getHardwareManager()
+            settings.wifiEnabled?.let { hardwareManager.setWifiEnabled(it) }
+            settings.bluetoothEnabled?.let { hardwareManager.setBluetoothEnabled(it) }
+            settings.gpsEnabled?.let { hardwareManager.setGpsEnabled(it) }
+            settings.usbEnabled?.let { hardwareManager.setUsbEnabled(it) }
+
+            // Start hardware enforcement if any settings defined
+            if (settings.wifiEnabled != null || settings.bluetoothEnabled != null ||
+                settings.gpsEnabled != null || settings.usbEnabled != null) {
+                val hardwarePolicy = com.openmdm.library.policy.HardwarePolicy.fromPolicySettings(settings)
+                hardwareManager.startEnforcement(hardwarePolicy)
+            }
+
+            // Apply screen settings
+            val screenManager = deviceOwnerManager.getScreenManager()
+            // setScreenCaptureDisabled writes to device_policies.xml — skip on API 24-27
+            if (settings.screenshotDisabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                screenManager.setScreenshotDisabled(true)
+            }
+            // setScreenTimeout/setBrightness use Settings.System (safe, no DPM state)
+            settings.screenTimeoutSeconds?.let { screenManager.setScreenTimeout(it) }
+            settings.brightnessLevel?.let { screenManager.setBrightness(it) }
+
+            // Apply restrictions — SKIP on API 24-27 (SOFT_KIOSK).
+            // User restrictions persist in device_policies.xml and cause system_server
+            // boot deadlock on API 24-27. On these versions, kiosk confinement relies
+            // on immersive mode + launcher shell instead of DPM restrictions.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (settings.restrictions.isNotEmpty()) {
+                    val restrictionManager = deviceOwnerManager.getRestrictionManager()
+                    settings.restrictions.forEach { restriction ->
+                        restrictionManager.setRestriction(restriction, true)
+                    }
+                }
+
+                val restrictionManager = deviceOwnerManager.getRestrictionManager()
+                if (settings.disallowInstallApps) {
+                    restrictionManager.setRestriction(UserManager.DISALLOW_INSTALL_APPS, true)
+                }
+                if (settings.disallowUninstallApps) {
+                    restrictionManager.setRestriction(UserManager.DISALLOW_UNINSTALL_APPS, true)
+                }
+                if (settings.disallowFactoryReset) {
+                    restrictionManager.setRestriction(UserManager.DISALLOW_FACTORY_RESET, true)
+                }
+                if (settings.disallowDebugging) {
+                    restrictionManager.setRestriction(UserManager.DISALLOW_DEBUGGING_FEATURES, true)
+                }
+                if (settings.disallowCamera) {
+                    deviceOwnerManager.setCameraDisabled(true)
+                }
+            } else {
+                android.util.Log.i("OpenMDM.MDMService",
+                    "Skipping DPM restrictions on API ${Build.VERSION.SDK_INT} (SOFT_KIOSK) to prevent boot deadlock")
+            }
+
+            // Apply the password policy.
+            //
+            // PolicySettings has declared expiration, history, complexity
+            // minimums and a failed-attempt limit all along, and only quality
+            // and minimum length were ever applied. The rest were parsed,
+            // typed, and dropped — so an operator could set "passwords expire
+            // every 90 days", watch it save, and manage a fleet whose passwords
+            // never expired.
+            val passwordFailures = deviceOwnerManager.applyPasswordPolicy(settings)
+            if (passwordFailures.isNotEmpty()) {
+                // One rule an OEM rejects must not silently take the rest down
+                // with it, but it must be visible.
+                Log.w(TAG, "Password policy partially applied; failed: ${passwordFailures.keys}")
+            }
+
+            // Install certificates the policy carries.
+            //
+            // EapConfig has always declared caCertificate / clientCertificate /
+            // clientKey, and NetworkManager only ever applied identity and
+            // anonymousIdentity — so a WPA2-Enterprise network needing a client
+            // certificate simply could not be joined, and an EAP network with no
+            // CA pinned validated against nothing.
+            settings.certificates.forEach { cert ->
+                val certManager = deviceOwnerManager.getCertificateManager()
+                val alias = cert.alias
+                val privateKey = cert.privateKey
+                val result = if (privateKey != null && alias != null) {
+                    certManager.installClientCertificate(
+                        alias = alias,
+                        certificatePem = cert.certificate,
+                        privateKeyPem = privateKey,
+                    )
+                } else {
+                    certManager.installCaCertificate(cert.certificate)
+                }
+                result.onFailure { Log.w(TAG, "Certificate install failed", it) }
+            }
+
+            // Apply the OS update policy, so a kiosk does not reboot
+            // mid-transaction because Google shipped a patch.
+            settings.osUpdatePolicy?.let { policy ->
+                deviceOwnerManager.getSystemUpdateManager()
+                    .setPolicy(policy.toOsUpdatePolicy())
+                    .onFailure { Log.w(TAG, "OS update policy failed", it) }
+            }
+
+            // Push managed configurations to third-party apps. This is how
+            // Android Enterprise configures an app that knows nothing about MDM.
+            settings.managedConfigurations.forEach { (packageName, config) ->
+                deviceOwnerManager.getManagedConfigurationManager()
+                    .setConfiguration(packageName, config)
+                    .onFailure { Log.w(TAG, "Managed config failed for $packageName", it) }
+            }
+
+            // Apply WiFi networks
+            if (settings.wifiNetworks.isNotEmpty()) {
+                val networkManager = deviceOwnerManager.getNetworkManager()
+                settings.wifiNetworks.forEach { wifiConfig ->
+                    networkManager.addWifiNetwork(wifiConfig)
+                }
+            }
+
+            // Deploy files
+            if (settings.fileDeployments.isNotEmpty()) {
+                val fileManager = deviceOwnerManager.getFileDeploymentManager()
+                settings.fileDeployments.forEach { fileConfig ->
+                    val deployment = FileDeployment(
+                        url = fileConfig.url,
+                        path = fileConfig.path,
+                        hash = fileConfig.hash,
+                        overwrite = fileConfig.overwrite
+                    )
+                    fileManager.deployFileSync(deployment)
+                }
+            }
+
+            // Apply launcher/app visibility settings.
+            // SKIP on API 24-27: setApplicationHidden() and addPersistentPreferredActivity()
+            // write persistent state to device_policies.xml. On boot, system_server's
+            // loadSettingsLocked() restores this state via cross-service binder calls to PMS
+            // that deadlock on API 24-27.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                (settings.launcherEnabled || settings.allowedApps.isNotEmpty() ||
+                settings.blockedApps.isNotEmpty())) {
+
+                val launcherManager = deviceOwnerManager.getLauncherManager()
+
+                // Determine visibility mode from launcher settings
+                val mode = when (settings.launcherMode) {
+                    "allowlist" -> VisibilityMode.ALLOWLIST
+                    "blocklist" -> VisibilityMode.BLOCKLIST
+                    else -> VisibilityMode.DEFAULT
+                }
+
+                // Apply app visibility policy
+                launcherManager.applyVisibilityPolicy(
+                    allowedApps = settings.allowedApps,
+                    blockedApps = settings.blockedApps,
+                    mode = mode
+                )
+
+                // Set as default launcher if requested and Device Owner.
+                if (settings.setAsDefaultLauncher && deviceOwnerManager.isDeviceOwner()) {
+                    val launcherActivity = ComponentName(
+                        this@MDMService,
+                        LauncherActivity::class.java
+                    )
+                    launcherManager.setAsDefaultLauncher(launcherActivity)
+                }
+
+                android.util.Log.i("OpenMDM.MDMService", "Applied launcher/app visibility settings")
+            }
+
+            // Always save full policy settings for kiosk mode restoration on boot
+            // This is used by BootReceiver and PackageInstalledReceiver
+            val fullPolicySettings = PolicyMapper.toMap(settings)
+            val fullSettingsJson = com.google.gson.Gson().toJson(fullPolicySettings)
+            mdmRepository.savePolicySettings(fullSettingsJson)
+            android.util.Log.i("OpenMDM.MDMService", "Saved full policy settings (kioskMode=${settings.kioskMode}, mainApp=${settings.mainApp})")
+
+            mdmRepository.markPolicyApplied(policy.version, fingerprint)
+            android.util.Log.i("OpenMDM.MDMService", "Policy ${policy.id} v${policy.version} applied")
+            AgentTelemetryHolder.event("policy_applied", mapOf("version" to policy.version, "forced" to force))
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Not recorded as applied: the next heartbeat hands it over again.
+            android.util.Log.e("OpenMDM.MDMService", "Failed to apply policy ${policy.id} v${policy.version}: ${e.message}", e)
+            AgentTelemetryHolder.event("policy_apply_failed", mapOf("version" to policy.version, "error" to (e.message ?: "?")))
+            false
         }
     }
 
@@ -2102,6 +2219,16 @@ class MDMService : LifecycleService() {
         /** Floor for the in-process poll loop, so it can never hammer the server. */
         private const val MIN_POLL_INTERVAL_MS = 15_000L
 
+        /** Window in which repeated post-enrollment sync triggers collapse into one. */
+        internal const val ENROLLMENT_SYNC_DEBOUNCE_MS = 30_000L
+
+        /**
+         * Whether a post-enrollment sync trigger should run, given when the
+         * last one started (elapsedRealtime; null if none, or it failed).
+         */
+        internal fun shouldRunEnrollmentSync(now: Long, lastStartedAt: Long?): Boolean =
+            lastStartedAt == null || now - lastStartedAt >= ENROLLMENT_SYNC_DEBOUNCE_MS
+
         /**
          * Whether the foreground service should run its in-process command
          * poll loop for the given persisted push provider.
@@ -2136,6 +2263,11 @@ class MDMService : LifecycleService() {
         const val ACTION_SYNC_NOW = "com.openmdm.agent.SYNC_NOW"
         const val ACTION_SYNC_AFTER_ENROLLMENT = "com.openmdm.agent.SYNC_AFTER_ENROLLMENT"
         const val ACTION_PROCESS_COMMAND = "com.openmdm.agent.PROCESS_COMMAND"
+        /** A policy the HeartbeatWorker received and this device has not applied yet. */
+        const val ACTION_APPLY_POLICY = "com.openmdm.agent.APPLY_POLICY"
+        const val EXTRA_POLICY = "com.openmdm.agent.extra.POLICY"
+        /** Set by CommandWorker on the persisted copy it hands back to run. */
+        const val EXTRA_FROM_WORKER = "com.openmdm.agent.extra.FROM_WORKER"
         const val ACTION_INSTALL_COMPLETE = "com.openmdm.agent.INSTALL_COMPLETE"
         const val ACTION_UNINSTALL_COMPLETE = "com.openmdm.agent.UNINSTALL_COMPLETE"
         // ACTION_UNENROLL was removed in Phase 1 — see comment in onStartCommand.

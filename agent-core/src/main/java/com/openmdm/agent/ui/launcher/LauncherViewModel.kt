@@ -108,11 +108,14 @@ class LauncherViewModel @Inject constructor(
         private const val DEVICE_OWNER_CHECK_INTERVAL_MS = 3000L
     }
 
+    // Before init: observeEnrollmentState() can reach the kiosk-app check while
+    // the constructor is still running (Main.immediate, cached DataStore state),
+    // and properties declared after init are still null at that point.
+    private val kioskApps = KioskApps.configured
+
     init {
         observeEnrollmentState()
     }
-
-    private val kioskApps = KioskApps.configured
 
     private fun isKioskAppInstalled(): Boolean = kioskApps.isInstalled(context.packageManager)
 

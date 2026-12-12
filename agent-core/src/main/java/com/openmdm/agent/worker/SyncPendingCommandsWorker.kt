@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
@@ -91,7 +92,12 @@ class SyncPendingCommandsWorker @AssistedInject constructor(
             .addTag("command_${command.id}")
             .build()
 
-        // Use KEEP policy to avoid duplicating work for the same command
-        workManager.enqueue(workRequest)
+        // Same unique name as WorkScheduler.scheduleCommand: KEEP leaves a
+        // command that is already queued alone instead of queuing it twice.
+        workManager.enqueueUniqueWork(
+            "${CommandWorker.WORK_NAME_PREFIX}${command.id}",
+            ExistingWorkPolicy.KEEP,
+            workRequest
+        )
     }
 }

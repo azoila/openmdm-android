@@ -66,6 +66,8 @@ class MDMRepository @Inject constructor(
         val SERVER_URL = stringPreferencesKey("server_url")
         val POLICY_VERSION = stringPreferencesKey("policy_version")
         val POLICY_SETTINGS = stringPreferencesKey("policy_settings")
+        /** [com.openmdm.agent.policy.PolicyFingerprint] of the last policy applied successfully. */
+        val APPLIED_POLICY_FINGERPRINT = stringPreferencesKey("applied_policy_fingerprint")
         val LAST_SYNC = stringPreferencesKey("last_sync")
         val PUSH_TOKEN = stringPreferencesKey("push_token")
 
@@ -266,6 +268,7 @@ class MDMRepository @Inject constructor(
             preferences.remove(Keys.REFRESH_TOKEN)
             preferences.remove(Keys.POLICY_VERSION)
             preferences.remove(Keys.POLICY_SETTINGS)
+            preferences.remove(Keys.APPLIED_POLICY_FINGERPRINT)
             preferences.remove(Keys.LAST_SYNC)
             // Clear the kiosk-suspended flag too. Any future
             // enrollment starts from a known state rather than
@@ -381,6 +384,23 @@ class MDMRepository @Inject constructor(
         context.dataStore.edit { preferences ->
             preferences[Keys.POLICY_SETTINGS] = settingsJson
         }
+    }
+
+    /**
+     * Record a policy as applied: the version the heartbeat reports from now
+     * on and the fingerprint that decides whether the next one must be applied.
+     * One edit, so the two never disagree after a power cut.
+     */
+    suspend fun markPolicyApplied(version: String?, fingerprint: String) {
+        context.dataStore.edit { preferences ->
+            version?.let { preferences[Keys.POLICY_VERSION] = it }
+            preferences[Keys.APPLIED_POLICY_FINGERPRINT] = fingerprint
+        }
+    }
+
+    /** Fingerprint of the last policy applied successfully, or null if none yet. */
+    suspend fun getAppliedPolicyFingerprint(): String? {
+        return context.dataStore.data.first()[Keys.APPLIED_POLICY_FINGERPRINT]
     }
 
     /**

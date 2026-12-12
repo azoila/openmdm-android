@@ -6,6 +6,7 @@ import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.openmdm.agent.data.*
+import com.openmdm.agent.policy.PolicyFingerprint
 import com.openmdm.agent.telemetry.AgentTelemetryHolder
 import com.openmdm.agent.unlock.LocalUnlockManager
 import com.openmdm.agent.util.DeviceInfoCollector
@@ -149,9 +150,10 @@ class HeartbeatWorker @AssistedInject constructor(
                     body.pendingCommands?.forEach { command ->
                         processCommandViaService(command, state.token)
                     }
-                    body.policyUpdate?.let { policy ->
-                        policy.version?.let { mdmRepository.updatePolicyVersion(it) }
-                    }
+                    // Never record the version here: it is what the server
+                    // reads as "applied". Hand a changed policy to the service,
+                    // which records it only after applying it.
+                    body.policyUpdate?.let { policy -> applyPolicyViaServiceIfChanged(policy) }
 
                     // Reconcile sticky settings (maintenance_mode, etc.)
                     // from server desired_state. The server's heartbeat-
@@ -255,6 +257,18 @@ class HeartbeatWorker @AssistedInject constructor(
             Log.e(TAG, "Token refresh error: ${e.message}")
             false
         }
+    }
+
+    private suspend fun applyPolicyViaServiceIfChanged(policy: PolicyResponse) {
+        val fingerprint = PolicyFingerprint.of(policy.version, policy.settings)
+        if (!PolicyFingerprint.needsApply(fingerprint, mdmRepository.getAppliedPolicyFingerprint())) return
+        Log.i(TAG, "Policy ${policy.id} v${policy.version} not applied yet, handing it to the service")
+        AgentTelemetryHolder.event("policy_apply_requested", mapOf("version" to policy.version))
+        val intent = android.content.Intent(applicationContext, com.openmdm.agent.service.MDMService::class.java).apply {
+            action = com.openmdm.agent.service.MDMService.ACTION_APPLY_POLICY
+            putExtra(com.openmdm.agent.service.MDMService.EXTRA_POLICY, com.google.gson.Gson().toJson(policy))
+        }
+        applicationContext.startService(intent)
     }
 
     private suspend fun processCommandViaService(command: CommandResponse, token: String) {
