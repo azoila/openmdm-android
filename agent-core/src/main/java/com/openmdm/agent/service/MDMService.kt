@@ -163,6 +163,10 @@ class MDMService : LifecycleService() {
     }
 
     private var heartbeatJob: Job? = null
+
+    /** elapsedRealtime when the last post-enrollment sync started; null if none or it failed. */
+    @Volatile
+    private var lastEnrollmentSyncAt: Long? = null
     private var heartbeatInterval: Long = DEFAULT_HEARTBEAT_INTERVAL
     private val policyApplyMutex = Mutex()
 
@@ -197,11 +201,21 @@ class MDMService : LifecycleService() {
             }
             ACTION_SYNC_NOW -> syncNow()
             ACTION_SYNC_AFTER_ENROLLMENT -> {
+                // Boot fires this from several places at once (boot receiver,
+                // launcher onCreate and onNewIntent): one sync covers them all.
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!shouldRunEnrollmentSync(now, lastEnrollmentSyncAt)) {
+                    android.util.Log.d("OpenMDM.MDMService", "Sync after enrollment already ran or running, skipping")
+                    return START_STICKY
+                }
+                lastEnrollmentSyncAt = now
                 android.util.Log.i("OpenMDM.MDMService", "Direct sync after enrollment triggered")
                 lifecycleScope.launch {
                     try {
                         sendHeartbeat()
                     } catch (e: Exception) {
+                        // Failed: let the next trigger try again straight away.
+                        lastEnrollmentSyncAt = null
                         android.util.Log.e("OpenMDM.MDMService", "Post-enrollment sync failed: ${e.message}")
                     }
                     // Enrolled now: there may be a ticket to listen with.
@@ -2204,6 +2218,16 @@ class MDMService : LifecycleService() {
 
         /** Floor for the in-process poll loop, so it can never hammer the server. */
         private const val MIN_POLL_INTERVAL_MS = 15_000L
+
+        /** Window in which repeated post-enrollment sync triggers collapse into one. */
+        internal const val ENROLLMENT_SYNC_DEBOUNCE_MS = 30_000L
+
+        /**
+         * Whether a post-enrollment sync trigger should run, given when the
+         * last one started (elapsedRealtime; null if none, or it failed).
+         */
+        internal fun shouldRunEnrollmentSync(now: Long, lastStartedAt: Long?): Boolean =
+            lastStartedAt == null || now - lastStartedAt >= ENROLLMENT_SYNC_DEBOUNCE_MS
 
         /**
          * Whether the foreground service should run its in-process command
