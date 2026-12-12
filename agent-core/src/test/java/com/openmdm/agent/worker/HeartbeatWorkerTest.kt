@@ -158,15 +158,15 @@ class HeartbeatWorkerTest {
     }
 
     @Test
-    fun `heartbeat updates policy version when policyUpdate is received`() = runTest {
+    fun `a policy not applied yet is handed to the service and its version is not recorded`() = runTest {
         val policyUpdate = PolicyResponse(
             id = "policy-1",
             name = "Test Policy",
-            version = "2.0",
-            settings = mapOf("kiosk" to true)
+            version = "2",
+            settings = mapOf("kioskMode" to true)
         )
-
         coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
+        coEvery { mdmRepository.getAppliedPolicyFingerprint() } returns "fingerprint-of-v1"
         coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
             okEnvelope(HeartbeatResponse(
                 success = true,
@@ -177,11 +177,46 @@ class HeartbeatWorkerTest {
             ))
         )
 
-        val worker = createWorker()
-        val result = worker.doWork()
+        val result = createWorker().doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        coVerify { mdmRepository.updatePolicyVersion("2.0") }
+        coVerify(exactly = 0) { mdmRepository.updatePolicyVersion(any()) }
+        coVerify(exactly = 0) { mdmRepository.markPolicyApplied(any(), any()) }
+        val started = org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
+        assertThat(started.action).isEqualTo(com.openmdm.agent.service.MDMService.ACTION_APPLY_POLICY)
+        val handed = com.google.gson.Gson().fromJson(
+            started.getStringExtra(com.openmdm.agent.service.MDMService.EXTRA_POLICY),
+            PolicyResponse::class.java
+        )
+        assertThat(handed.version).isEqualTo("2")
+        assertThat(handed.settings["kioskMode"]).isEqualTo(true)
+    }
+
+    @Test
+    fun `the policy already applied is not handed over again`() = runTest {
+        val policyUpdate = PolicyResponse(
+            id = "policy-1",
+            name = "Test Policy",
+            version = "2",
+            settings = mapOf("kioskMode" to true, "heartbeatInterval" to 60.0)
+        )
+        coEvery { mdmRepository.getEnrollmentState() } returns enrolledState
+        coEvery { mdmRepository.getAppliedPolicyFingerprint() } returns
+            com.openmdm.agent.policy.PolicyFingerprint.of("2", mapOf("heartbeatInterval" to 60, "kioskMode" to true))
+        coEvery { mdmApi.heartbeat(any(), any()) } returns Response.success(
+            okEnvelope(HeartbeatResponse(
+                success = true,
+                pendingCommands = null,
+                policyUpdate = policyUpdate,
+                message = null,
+                tokenRenewal = null
+            ))
+        )
+
+        createWorker().doWork()
+
+        assertThat(org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication()).nextStartedService).isNull()
+        coVerify(exactly = 0) { mdmRepository.updatePolicyVersion(any()) }
     }
 
     // ============================================
