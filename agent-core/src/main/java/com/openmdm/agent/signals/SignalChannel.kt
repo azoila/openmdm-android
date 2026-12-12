@@ -49,7 +49,8 @@ class SignalChannel(
     private val settleMs: Long = 1_000,
     private val minKickIntervalMs: Long = 10_000,
     private val random: Random = Random.Default,
-    private val clock: () -> Long = System::currentTimeMillis,
+    /** Monotonic milliseconds: a wall-clock jump back would stretch the kick floor. */
+    private val clock: () -> Long = ::monotonicMillis,
     private val log: (String) -> Unit = { Log.i(TAG, it) },
 ) {
 

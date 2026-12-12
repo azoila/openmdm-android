@@ -125,6 +125,20 @@ class MDMService : LifecycleService() {
         com.openmdm.agent.signals.NetworkChangeWatcher(this) { signalChannel.networkChanged() }
     }
 
+    private fun start(isPostUpdate: Boolean) {
+        lifecycleScope.launch {
+            // Before the heartbeat: its command replay would overwrite this state.
+            try {
+                recoverSelfUpdate(isPostUpdate)
+            } catch (e: Exception) {
+                android.util.Log.e("OpenMDM.MDMService", "Self-update recovery failed: ${e.message}")
+            } finally {
+                startHeartbeat()
+                startSignals()
+            }
+        }
+    }
+
     private fun startSignals() {
         if (!OpenMdmAgent.config.signals) return
         signalChannel.start(lifecycleScope)
@@ -156,21 +170,18 @@ class MDMService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
 
-        when (intent?.action) {
-            ACTION_START -> {
-                val isPostUpdate = intent.getBooleanExtra("isPostUpdate", false)
-                lifecycleScope.launch {
-                    // Before the heartbeat: its command replay would overwrite this state.
-                    try {
-                        recoverSelfUpdate(isPostUpdate)
-                    } catch (e: Exception) {
-                        android.util.Log.e("OpenMDM.MDMService", "Self-update recovery failed: ${e.message}")
-                    } finally {
-                        startHeartbeat()
-                        startSignals()
-                    }
-                }
-            }
+        val action = intent?.action
+        // Android restarts a killed START_STICKY service with a null intent,
+        // and a push or install callback can be the first intent a new
+        // service sees. Either way nothing else would start the heartbeat
+        // and the signal channel: start them as ACTION_START does.
+        if (startsImplicitly(action, heartbeatStarted)) {
+            android.util.Log.i("OpenMDM.MDMService", "Service (re)created by ${action ?: "a sticky restart"}; starting")
+            start(isPostUpdate = false)
+        }
+
+        when (action) {
+            ACTION_START -> start(isPostUpdate = intent.getBooleanExtra("isPostUpdate", false))
             ACTION_STOP -> {
                 stopHeartbeat()
                 stopSignals()
@@ -2075,6 +2086,14 @@ class MDMService : LifecycleService() {
     )
 
     companion object {
+        /**
+         * Whether an intent other than ACTION_START must start the service's
+         * loops: a sticky restart (null action) or the first intent of a new
+         * service, never ACTION_STOP and never twice.
+         */
+        internal fun startsImplicitly(action: String?, started: Boolean): Boolean =
+            !started && action != ACTION_START && action != ACTION_STOP
+
         private const val TAG = "OpenMDM.MDMService"
 
         /** pushConfig.provider value that means "no push — poll for commands". */

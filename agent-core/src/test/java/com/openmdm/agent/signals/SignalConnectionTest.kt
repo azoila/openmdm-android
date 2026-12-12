@@ -129,6 +129,37 @@ class SignalConnectionTest {
     }
 
     @Test
+    fun `connects with the client ID the ticket names`() = runBlocking {
+        var clientId: String? = null
+        val broker = object : FakeBroker() {
+            override fun onPacket(ws: WebSocket, packet: MqttPacketIn) {
+                if (packet.type == 1) {
+                    // Variable header is 10 bytes; then the client ID, length-prefixed.
+                    val length = ((packet.body[10].toInt() and 0xFF) shl 8) or (packet.body[11].toInt() and 0xFF)
+                    clientId = String(packet.body, 12, length)
+                }
+                super.onPacket(ws, packet)
+                if (packet.type == 8) ws.close(1000, "done")
+            }
+        }
+        server.enqueue(MockResponse().withWebSocketUpgrade(broker))
+
+        connection().run(ticket().copy(clientId = "fleet-prod-d-1"), {}, {})
+
+        assertThat(clientId).isEqualTo("fleet-prod-d-1")
+    }
+
+    @Test
+    fun `falls back to a random client ID when the ticket has none or an unsafe one`() {
+        val connection = connection()
+        for (given in listOf(null, "", "a*", "a b", "x".repeat(129))) {
+            val id = connection.clientIdFor(ticket().copy(clientId = given))
+            assertThat(id).matches("^openmdm-agent-[0-9a-f]{16}$")
+        }
+        assertThat(connection.clientIdFor(ticket().copy(clientId = "ok-1_a.b:c"))).isEqualTo("ok-1_a.b:c")
+    }
+
+    @Test
     fun `a refused CONNECT ends with its return code`() = runBlocking {
         val broker = object : FakeBroker() {
             override fun onPacket(ws: WebSocket, packet: MqttPacketIn) {
