@@ -121,6 +121,7 @@ class CommandWorker @AssistedInject constructor(
         val intent = Intent(applicationContext, MDMService::class.java).apply {
             action = MDMService.ACTION_PROCESS_COMMAND
             putExtra(MDMService.EXTRA_COMMAND, Gson().toJson(command))
+            putExtra(MDMService.EXTRA_FROM_WORKER, true)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

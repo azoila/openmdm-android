@@ -121,6 +121,9 @@ class MDMService : LifecycleService() {
         )
     }
 
+    /** Keeps a command delivered by several channels from running twice. */
+    private val commandGuard = CommandGuard()
+
     /** A new default network: the open signal socket may be dead, so reconnect now. */
     private val networkWatcher by lazy {
         com.openmdm.agent.signals.NetworkChangeWatcher(this) { signalChannel.networkChanged() }
@@ -202,7 +205,8 @@ class MDMService : LifecycleService() {
             }
             ACTION_PROCESS_COMMAND -> {
                 val commandJson = intent.getStringExtra(EXTRA_COMMAND)
-                commandJson?.let { processIncomingCommand(it) }
+                val fromWorker = intent.getBooleanExtra(EXTRA_FROM_WORKER, false)
+                commandJson?.let { processIncomingCommand(it, fromWorker) }
             }
             ACTION_INSTALL_COMPLETE -> {
                 val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME)
@@ -470,13 +474,30 @@ class MDMService : LifecycleService() {
         }
     }
 
-    private suspend fun processCommand(command: CommandResponse, token: String) {
+    /**
+     * @param fromWorker true when this is the persisted copy handed back by
+     *   its CommandWorker (the one that runs it); false for a delivery from
+     *   the server (heartbeat or push).
+     */
+    private suspend fun processCommand(command: CommandResponse, token: String, fromWorker: Boolean = false) {
         val commandType = normalizeCommandType(command.type)
+
+        // Push and signal can each trigger a heartbeat that returns the same
+        // command before its ack lands. Immediate commands are never
+        // persisted, so remember their ids for a while instead.
+        // Push-built wipe/lock commands carry no id (Gson leaves it null).
+        val commandId: String? = command.id
+        fun duplicateImmediate(): Boolean {
+            if (fromWorker || commandId.isNullOrBlank() || commandGuard.claimDelivery(commandId)) return false
+            android.util.Log.i("OpenMDM.MDMService", "Command ${command.id} already handled, skipping duplicate delivery")
+            return true
+        }
 
         // Unenroll/free_device commands execute immediately — cannot go through WorkManager
         // because cleanup cancels all work
         val customAction = if (commandType == "custom") command.payload?.get("action") as? String else null
         if (customAction == "unenroll" || customAction == "free_device") {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing $customAction command ${command.id} immediately")
             executeCommandImmediately(command, token)
             return
@@ -484,6 +505,7 @@ class MDMService : LifecycleService() {
 
         // Critical commands execute immediately without WorkManager
         if (commandType in CommandWorker.CRITICAL_COMMANDS) {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing critical command ${command.id} (type: $commandType) immediately")
             executeCommandImmediately(command, token)
             return
@@ -492,6 +514,7 @@ class MDMService : LifecycleService() {
         // Kiosk commands execute immediately — they emit events to KioskEventBus
         // and enterKiosk must launch LauncherActivity for foreground lock task entry
         if (commandType == "enterKiosk" || commandType == "exitKiosk") {
+            if (duplicateImmediate()) return
             android.util.Log.i("OpenMDM.MDMService", "Executing kiosk command ${command.id} (type: $commandType) immediately")
             executeCommandImmediately(command, token)
             return
@@ -504,7 +527,13 @@ class MDMService : LifecycleService() {
                 android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} already ${existingCommand.status}, skipping")
                 return
             }
-            android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} in database (status: ${existingCommand.status}), executing directly")
+            if (!fromWorker) {
+                // Already persisted and scheduled: its CommandWorker runs it.
+                // Running it here too executed every such command twice.
+                android.util.Log.i("OpenMDM.MDMService", "Command ${command.id} already scheduled (status: ${existingCommand.status}), skipping duplicate delivery")
+                return
+            }
+            android.util.Log.d("OpenMDM.MDMService", "Command ${command.id} handed back by its worker (status: ${existingCommand.status}), executing")
             executeCommandImmediately(command, token)
             return
         }
@@ -543,6 +572,24 @@ class MDMService : LifecycleService() {
      * Used for wipe, lock, factoryReset, etc. that must execute ASAP.
      */
     private suspend fun executeCommandImmediately(command: CommandResponse, token: String) {
+        // Push-built wipe/lock commands carry no id (Gson leaves it null).
+        val commandId: String? = command.id
+        if (commandId.isNullOrBlank()) {
+            executeCommandOnce(command, token)
+            return
+        }
+        if (!commandGuard.startRun(commandId)) {
+            android.util.Log.i("OpenMDM.MDMService", "Command $commandId already running, skipping")
+            return
+        }
+        try {
+            executeCommandOnce(command, token)
+        } finally {
+            commandGuard.endRun(commandId)
+        }
+    }
+
+    private suspend fun executeCommandOnce(command: CommandResponse, token: String) {
         // Acknowledge receipt. Non-fatal, like every other ack: when the
         // server is unreachable (e.g. the 2026-11-11 pinning lockout) the
         // command must still run. A throw here used to skip execution,
@@ -1631,7 +1678,7 @@ class MDMService : LifecycleService() {
         stopSelf()
     }
 
-    private fun processIncomingCommand(commandJson: String) {
+    private fun processIncomingCommand(commandJson: String, fromWorker: Boolean = false) {
         lifecycleScope.launch {
             try {
                 android.util.Log.d("OpenMDM.MDMService", "Processing incoming command: $commandJson")
@@ -1651,7 +1698,7 @@ class MDMService : LifecycleService() {
                 }
 
                 // Process the command
-                processCommand(command, state.token)
+                processCommand(command, state.token, fromWorker)
             } catch (e: Exception) {
                 android.util.Log.e("OpenMDM.MDMService", "Error processing incoming command: ${e.message}", e)
             }
@@ -2144,6 +2191,8 @@ class MDMService : LifecycleService() {
         const val ACTION_SYNC_NOW = "com.openmdm.agent.SYNC_NOW"
         const val ACTION_SYNC_AFTER_ENROLLMENT = "com.openmdm.agent.SYNC_AFTER_ENROLLMENT"
         const val ACTION_PROCESS_COMMAND = "com.openmdm.agent.PROCESS_COMMAND"
+        /** Set by CommandWorker on the persisted copy it hands back to run. */
+        const val EXTRA_FROM_WORKER = "com.openmdm.agent.extra.FROM_WORKER"
         const val ACTION_INSTALL_COMPLETE = "com.openmdm.agent.INSTALL_COMPLETE"
         const val ACTION_UNINSTALL_COMPLETE = "com.openmdm.agent.UNINSTALL_COMPLETE"
         // ACTION_UNENROLL was removed in Phase 1 — see comment in onStartCommand.
