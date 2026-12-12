@@ -368,7 +368,10 @@ class MDMService : LifecycleService() {
 
             while (isActive) {
                 try {
-                    sendHeartbeat()
+                    // Not forced: an unchanged policy is skipped by its
+                    // fingerprint, so the loop no longer re-applies it (and
+                    // re-pushes app restrictions) every interval.
+                    sendHeartbeat(forcePolicy = false)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -394,7 +397,12 @@ class MDMService : LifecycleService() {
         android.util.Log.d("OpenMDM.MDMService", "Immediate sync triggered")
     }
 
-    private suspend fun sendHeartbeat() {
+    /**
+     * @param forcePolicy apply the returned policy even when its fingerprint
+     *   matches the last applied one. True for boot/enrollment sync and the
+     *   `sync` command (re-assert the policy); false for the poll loop.
+     */
+    private suspend fun sendHeartbeat(forcePolicy: Boolean = true) {
         val state = mdmRepository.getEnrollmentState()
         if (!state.isEnrolled || state.token == null || state.deviceId == null) return
 
@@ -450,7 +458,7 @@ class MDMService : LifecycleService() {
                 }
 
                 // The version is recorded by applyPolicyNow once applied.
-                body.policyUpdate?.let { policy -> applyPolicy(policy, force = true) }
+                body.policyUpdate?.let { policy -> applyPolicy(policy, force = forcePolicy) }
 
                 body.policyUpdate?.settings?.get("heartbeatInterval")?.let { interval ->
                     (interval as? Number)?.let {
@@ -1719,9 +1727,9 @@ class MDMService : LifecycleService() {
 
     /**
      * Apply [policy] in the background. With [force] false (policy handed over
-     * by the HeartbeatWorker) it is skipped when it is the policy last applied;
-     * with [force] true (the service's own heartbeat: boot, `sync` command,
-     * poll loop) it is re-applied, as before.
+     * by the HeartbeatWorker, or returned to the poll loop) it is skipped when
+     * it is the policy last applied; with [force] true (boot/enrollment sync,
+     * `sync` command) it is re-applied.
      */
     private fun applyPolicy(policy: PolicyResponse, force: Boolean) {
         lifecycleScope.launch { applyPolicyNow(policy, force) }
